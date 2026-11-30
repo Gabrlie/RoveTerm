@@ -5,6 +5,24 @@ This file documents notable changes to RoveTerm in both Simplified Chinese and E
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-30
+
+### 中文更新日志
+
+- **Android 与 iOS 移动端完整适配**：新增 `tauri-plugin-rove-mobile` 原生桥接，提供 Android Keystore / iOS Keychain 主密钥托管、生物识别与屏幕锁保护切换、原生安全区域与软键盘遮挡高度适配，以及 Android 前台保活服务（支持活动会话与待审批任务计数、一键断开全部）和 iOS 后台任务保活；同步更新 RoveTerm 专属自适应应用图标，Android 正式版自动派生单调递增 `versionCode`。
+- **移动端原生三标签外壳与沉浸式触控终端**：小于 768px 屏幕采用「主机 / 工具 / 设置」三标签底部导航、独立设置页、全屏表单页与返回手势栈（平板及以上保留自由分屏）；单会话终端配备固定 2×7 Termux 风格圆角快捷键网格（支持 `CTRL`/`ALT` 单次触发与自定义布局）、长按菜单、单指滑动滚动与双指捏合调字号。
+- **移动端内置用户态 Tailscale（零 VPN 权限）**：移动 profile 启用 `rove-tailscale`，运行于进程内用户态网络栈，Android 无需 `VpnService`、iOS 无需 Network Extension 权限（免费 Apple ID 自签名可用且可与系统 VPN 共存）；接入 Android `ConnectivityManager` 与 iOS `NWPathMonitor + getifaddrs` 原生网络监听驱动 `ExternalNetmon`，覆盖 Wi-Fi ↔ 5G 切网与同局域网直连，切回前台自动探测控制面并唤醒浏览器 OAuth 授权轮询；完整支持尾网 SSH 拨号、全屏设备列表、Ping 测速、`server_stats` 路径徽标与解锁自动重连。
+- **移动端 SFTP、代码编辑器、AI 助手与运维总管**：`FileBrowser` 与 `TextEditor` 适配窄屏列表、长按多选、默认自动换行、符号输入栏、系统选择器暂存上传及原生分享/保存到设备，支持从系统文件选择器导入 SSH 配置；`SettingsDialog`、`KeysDialog` 与 `AuditDialog` 支持列表/详情两级推入导航，AI 对话与总管输入适配触控换行并自动隐藏桌面专用本地能力。
+- **双通道更新、Android 应用内安装器与跨平台按资产过滤**：新增「稳定版 / 测试版」更新通道切换，客户端按 Release 实际包含的平台资产筛选更新并净化更新说明格式；Android 新增流式下载已签名 APK、增量 SHA-256 校验与 `FileProvider` 系统安装器自动拉起（支持未知来源权限引导与断点缓存复用）。
+
+### English Changelog
+
+- **Full Android & iOS Mobile Support**: Added `tauri-plugin-rove-mobile` native bridges for Android Keystore and iOS Keychain master-key storage, biometric/device-credential vault protection, native safe-area and IME keyboard insets, Android foreground keep-alive service (tracking active sessions and pending approvals with one-tap disconnect), and iOS background task keep-alive, alongside RoveTerm adaptive icons and automatic monotonic Android `versionCode` derivation.
+- **Native 3-Tab Mobile Shell & Immersive Touch Terminal**: Compact viewports (`< 768px`) adopt a 3-tab bottom navigation shell (**Hosts / Tools / Settings**), standalone Settings page, full-screen forms, and unified back-stack navigation (while tablets retain full split panes). Single-session terminals feature a customizable 2×7 Termux-style touch key grid with one-shot `CTRL`/`ALT` indicators, long-press context menus, touch scrolling, and pinch-to-zoom font sizing.
+- **Built-In Userspace Tailscale on Mobile (Zero VPN Permissions)**: Enabled in-process userspace `rove-tailscale` on mobile without requiring Android `VpnService` or iOS Network Extension entitlements (compatible with free Apple ID self-signing and system VPNs). Bridged native Android (`ConnectivityManager`) and iOS (`NWPathMonitor` + `getifaddrs`) network snapshots into `ts_runtime` via `ExternalNetmon` for seamless Wi-Fi ↔ cellular switches and LAN direct paths, with foreground control probes and 400ms-grace OAuth poll wakeup, full-screen peer management, latency probes, path badges, and auto-reconnect on vault unlock.
+- **Mobile SFTP, Code Editor, AI Assistant & Fleet Ops**: Adapted `FileBrowser` and `TextEditor` for compact touch workflows with long-press multi-select, default word wrap, symbol toolbar, system-picker staged uploads, native share/export sheets, and SSH config import; converted Settings, Keys, and Audit views to Master-Detail navigation with touch-friendly AI/Ops composers while gating desktop-only local tooling.
+- **Dual Release Channels, In-App Android APK Installer & Per-Platform Filtering**: Added Stable/Beta release channel selection, per-platform asset filtering so unchanged platforms are not prompted unnecessarily, sanitized release notes, and in-app Android APK streaming download with incremental SHA-256 verification, `FileProvider` package installation, unknown-sources permission guidance, and verified cache reuse.
+
 ## [0.3.0-beta.4] - 2026-11-27
 
 ### 中文更新日志
