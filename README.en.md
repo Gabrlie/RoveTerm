@@ -19,7 +19,7 @@
 
 ## 📋 Overview
 
-**RoveTerm** is a lightweight, cross-platform smart terminal built on a **Rust static-plugin kernel + Tauri 2 + Svelte 5**, targeting Windows, macOS, Linux, and Android (mobile adaptation in progress).
+**RoveTerm** is a lightweight, cross-platform smart terminal built on a **Rust static-plugin kernel + Tauri 2 + Svelte 5**, targeting Windows, macOS, Linux, and Android (plus self-signed iOS / iPadOS support).
 
 Instead of bouncing across separate terminal windows, SFTP apps, VPN clients, monitoring dashboards, and AI chats, RoveTerm unifies **multiplexed SSH, an embedded Tailscale engine, SFTP with a workspace code editor, port forwarding, live server telemetry, an encrypted credential vault with E2EE sync, and policy-gated AI & Fleet Ops** inside a single crisp native window.
 
@@ -28,7 +28,7 @@ Instead of bouncing across separate terminal windows, SFTP apps, VPN clients, mo
 - 🚀 **Lightweight Native Architecture** - Powered by a Rust plugin core, Tauri 2, and Svelte 5 with zero heavy Electron overhead and optional WebGL terminal rendering
 - 🪟 **VSCode-Style Workspace** - Multi-tab groups, arbitrary horizontal/vertical splits, drag-and-drop tab transfers without dropping live sessions, and automatic workspace restore
 - 🔌 **Multiplexed SSH Engine** - Terminals, SFTP, and live telemetry share one SSH connection per host; supports multi-hop jump hosts (`ProxyJump` import), HTTP/SOCKS5 proxies, and strict host-key verification
-- 🌐 **Embedded Tailscale Engine** - Built-in `tailscale-rs` on desktop with no external daemon required: peer device dialog, batch latency probes, **Direct vs. DERP relay region** badges, and one-click host route conversion
+- 🌐 **Embedded Tailscale Engine** - Built-in userspace `tailscale-rs` on both desktop and mobile with no external daemon or mobile VPN permissions required: peer device dialog, batch latency probes, **Direct vs. DERP relay region** badges, and one-click host route conversion
 - 📂 **SFTP & Workspace Code Editor** - Drag-and-drop transfer queue with conflict prompts; double-click text/config files to edit in built-in CodeMirror 6 tabs beside terminals, or edit externally via the OS default app with auto-upload on save
 - 🔀 **Port Forwarding Manager** - Saved local (`-L`), remote (`-R`), and dynamic SOCKS5 (`-D`) rules per host with auto-start on connect and live active connection counts
 - 📊 **Live Server Status & Terminal Mini Bar** - Per-core CPU charts, memory/swap, interface throughput, disk usage, and a customizable bottom status bar on remote terminals
@@ -43,7 +43,7 @@ Instead of bouncing across separate terminal windows, SFTP apps, VPN clients, mo
 - [x] **Update Checking & Signed In-App Updater** - Desktop `tauri-plugin-updater` minisign verification, GitHub Releases fallback, and `latest-android.json` manifest
 - [ ] 🐳 **Docker Management** - Start/stop local & remote containers, live log streaming, one-click container `exec` shells, image/volume/network inspection, and Compose stack views
 - [ ] 🧵 **Process & Network / Port Thread Inspector** - Live process tree, per-thread CPU & memory breakdown, listening port lookup, and active TCP/UDP socket tracing
-- [ ] 📱 **Android & iOS Mobile Polish** - Touch shortcut toolbar, gesture navigation & splits, Android Keystore / iOS Keychain unlock, Android in-app APK SHA-256 verification & native `PackageInstaller`, and adaptive mobile layouts
+- [x] 📱 **Android & iOS Mobile Polish** - Native 3-tab shell, 2×7 touch shortcut grid, Android Keystore / iOS Keychain biometric unlock, mobile SFTP/editor & native share/export, in-app APK SHA-256 verification & native installer, and built-in userspace Tailscale on mobile
 - [ ] ☁️ **More Sync Backends & Distribution Channels** - Graphical onboarding for S3 / Gist sync backends alongside Homebrew, Winget, AUR, and Flatpak packaging
 
 ## 🚀 Local Development & Builds
@@ -118,7 +118,7 @@ For a manual macOS release, add `APPLE_SIGNING_IDENTITY="-"` to the build comman
 - **Tokio & russh** - Async runtime and pure-Rust SSH, SFTP, and port-forwarding multiplexer
 - **SQLite (rusqlite) & XChaCha20-Poly1305 / Argon2id** - Durable journal, per-field encrypted vault, and E2EE sync
 - **rustls + ring** - Unified pure-Rust TLS stack across desktop and mobile without OpenSSL
-- **tailscale-rs** - Embedded desktop tailnet runtime (WireGuard, Disco path probing, DERP relays)
+- **tailscale-rs** - Embedded cross-platform userspace tailnet runtime (WireGuard, Disco path probing, DERP relays, native mobile network bridge)
 - **tauri-plugin-updater (minisign)** - Signed release verification and in-app desktop updates
 
 ### System & Protocol Integrations
@@ -141,7 +141,7 @@ RoveTerm/
 │   ├── rove-journal/          # SQLite durable event journal
 │   ├── rove-sync/             # E2EE multi-device sync (local directory / WebDAV)
 │   ├── rove-http/             # Shared HTTPS client builder (rustls + ring)
-│   ├── rove-tailscale/        # Embedded desktop Tailscale service and TCP dialer
+│   ├── rove-tailscale/        # Embedded cross-platform userspace Tailscale service and TCP dialer
 │   ├── rove-ai/               # AI assistant, risk classifier, policy gate, ACP & MCP bridge
 │   └── rove-ops/              # Persistent fleet operations, scopes, and worker scheduler
 ├── src-tauri/                  # Tauri 2 shell (desktop / mobile profiles & IPC commands)
@@ -184,7 +184,7 @@ RoveTerm/
 | **macOS** | [![macOS Apple Silicon](https://img.shields.io/badge/DMG-Apple%20Silicon-000000.svg?logo=apple&logoColor=white)](https://github.com/Gabrlie/RoveTerm/releases/latest) [![macOS Intel x64](https://img.shields.io/badge/DMG-Intel%20x64-374151.svg?logo=apple&logoColor=white)](https://github.com/Gabrlie/RoveTerm/releases/latest) [![macOS Universal](https://img.shields.io/badge/DMG-Universal-00A9E0.svg?logo=apple&logoColor=white)](https://github.com/Gabrlie/RoveTerm/releases/latest) | ✅ Signed in-app updates (`.app.tar.gz`) |
 | **Windows** | [![Windows x64](https://img.shields.io/badge/Setup-x64-2d7d9a.svg?logo=windows&logoColor=white)](https://github.com/Gabrlie/RoveTerm/releases/latest) [![Windows ARM64](https://img.shields.io/badge/Setup-ARM64-67b7d1.svg?logo=windows&logoColor=white)](https://github.com/Gabrlie/RoveTerm/releases/latest) | ✅ Signed in-app updates (NSIS `.exe`) |
 | **Linux** | [![Linux AppImage](https://img.shields.io/badge/AppImage-x64%20%2F%20ARM64-f84e29.svg?logo=linux&logoColor=white)](https://github.com/Gabrlie/RoveTerm/releases/latest) [![Linux Debian](https://img.shields.io/badge/DebPackage-x64%20%2F%20ARM64-FF9966.svg?logo=debian&logoColor=white)](https://github.com/Gabrlie/RoveTerm/releases/latest) [![Linux RPM](https://img.shields.io/badge/RpmPackage-x64%20%2F%20ARM64-F1B42F.svg?logo=redhat&logoColor=white)](https://github.com/Gabrlie/RoveTerm/releases/latest) | ✅ AppImage in-app signed updates |
-| **Android** | [![Android APK](https://img.shields.io/badge/APK-ARMv8-168039.svg?logo=android&logoColor=white)](https://github.com/Gabrlie/RoveTerm/releases/latest) | 🚧 Manifest & SHA-256 check ready (see Roadmap) |
+| **Android** | [![Android APK](https://img.shields.io/badge/APK-ARMv8-168039.svg?logo=android&logoColor=white)](https://github.com/Gabrlie/RoveTerm/releases/latest) | ✅ In-app SHA-256 download & install (`latest-android.json`) |
 
 </div>
 

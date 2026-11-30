@@ -19,7 +19,7 @@
 
 ## 📋 项目简介
 
-**RoveTerm** 是一款基于 **Rust 插件内核 + Tauri 2 + Svelte 5** 构建的轻量级跨平台智能终端，覆盖 Windows、macOS、Linux（桌面端）与 Android（持续适配中）。
+**RoveTerm** 是一款基于 **Rust 插件内核 + Tauri 2 + Svelte 5** 构建的轻量级跨平台智能终端，覆盖 Windows、macOS、Linux（桌面端）与 Android（及 iOS / iPadOS 用户自签名支持）。
 
 它把日常运维最常来回切换的工具收进同一个原生窗口：**SSH 多路复用、内置 Tailscale 尾网、SFTP 文件浏览与工作区代码编辑器、端口转发、实时服务器监控、加密凭据库与多设备同步，以及受本地风险策略约束的 AI 助手与运维总管**。
 
@@ -28,7 +28,7 @@
 - 🚀 **轻量原生架构** - 基于 Rust 核心插件 + Tauri 2 + Svelte 5，无需重型 Electron 运行时，桌面端支持 WebGL 终端加速
 - 🪟 **VSCode 风格工作区** - 多标签、任意方向分屏、拖拽跨组不中断会话，重启自动恢复布局
 - 🔌 **高效 SSH 连接池** - 同一主机的终端、SFTP 与状态监控自动复用单条连接；支持多级跳板机（`ProxyJump` 导入）、HTTP / SOCKS5 代理与严格 host key 指纹保护
-- 🌐 **内置 Tailscale 尾网引擎** - 桌面端内置 `tailscale-rs`，无需额外安装守护进程；提供独立设备窗口、批量测速、**直连 / DERP 中继区域**标识与主机一键切换尾网路由
+- 🌐 **内置 Tailscale 尾网引擎** - 桌面与移动端均内置用户态 `tailscale-rs`，无需额外守护进程或移动 VPN 权限；提供设备窗口、批量测速、**直连 / DERP 中继区域**标识与主机一键切换尾网路由
 - 📂 **SFTP 与工作区代码编辑器** - 拖拽传输队列与冲突处理；双击文本 / 配置文件直接以工作区标签页打开内置 CodeMirror 6 编辑器，也支持调用系统外部编辑器并在保存后自动回传
 - 🔀 **端口转发管理** - 按主机持久化本地（`-L`）、远程（`-R`）与动态 SOCKS5（`-D`）转发规则，支持随终端自动启动并实时查看活跃连接数
 - 📊 **实时服务器状态与底栏微监控** - 右侧状态面板展示每核 CPU 折线、内存 / Swap、多网卡速率与磁盘占用，远端终端底部可开启定制迷你状态条
@@ -43,7 +43,7 @@
 - [x] **更新检测与应用内签名自动更新** - 桌面端 `tauri-plugin-updater` 验签更新、GitHub Releases 兜底检测与 `latest-android.json` 清单
 - [ ] 🐳 **Docker 管理** - 本机与远端容器启停、实时日志流、一键进入容器 Exec 终端、镜像 / 卷 / 网络管理与 Compose 编排视图
 - [ ] 🧵 **进程与网络 / 端口线程查询** - 实时进程树、线程级 CPU / 内存占用排行、监听端口与 TCP / UDP 连接反查（快速定位端口占用进程）
-- [ ] 📱 **Android 与 iOS 移动端深度适配** - 触控快捷键栏、手势切屏与分屏、Android Keystore / iOS Keychain 解锁、Android 应用内 APK 校验与原生安装器、移动端响应式体验
+- [x] 📱 **Android 与 iOS 移动端深度适配** - 三标签原生导航、2×7 触控快捷键栏、Android Keystore / iOS Keychain 生物识别解锁、SFTP / 编辑器与系统分享导出、应用内 APK 验签安装及移动端用户态 Tailscale
 - [ ] ☁️ **更多同步后端与包生态** - S3 / Gist 同步界面接入，以及 Homebrew / Winget / AUR / Flatpak 分发渠道
 
 ## 🚀 本地开发与构建
@@ -118,7 +118,7 @@ pnpm release:prepare --tag v0.2.0
 - **Tokio & russh** - 异步运行时与纯 Rust SSH / SFTP / 端口转发连接复用引擎
 - **SQLite (rusqlite) & XChaCha20-Poly1305 / Argon2id** - 本地事件日志、按字段加密凭据库与端到端多设备同步
 - **rustls + ring** - 统一纯 Rust TLS 栈，桌面与移动端零 OpenSSL 依赖
-- **tailscale-rs** - 嵌入式桌面端尾网运行时（WireGuard / Disco 探测 / DERP 中继）
+- **tailscale-rs** - 嵌入式跨平台用户态尾网运行时（WireGuard / Disco 探测 / DERP 中继 / 移动端原生网络监听）
 - **tauri-plugin-updater (minisign)** - 签名校验更新清单与增量安装能力
 
 ### 系统与协议集成
@@ -141,7 +141,7 @@ RoveTerm/
 │   ├── rove-journal/          # SQLite 持久事件日志
 │   ├── rove-sync/             # 端到端加密多设备同步（本地目录 / WebDAV）
 │   ├── rove-http/             # 统一 HTTPS 客户端构造（rustls + ring）
-│   ├── rove-tailscale/        # 桌面端内置 Tailscale 尾网服务与 TCP 拨号器
+│   ├── rove-tailscale/        # 跨平台内置用户态 Tailscale 尾网服务与 TCP 拨号器
 │   ├── rove-ai/               # AI 助手、命令风险分级、审批策略、ACP 与 MCP 桥接
 │   └── rove-ops/              # 持久运维任务、主机授权范围与 worker 调度
 ├── src-tauri/                  # Tauri 2 应用外壳（desktop / mobile profile 与 IPC 命令）
@@ -184,7 +184,7 @@ RoveTerm/
 | **macOS** | [![macOS Apple Silicon](https://img.shields.io/badge/DMG-Apple%20Silicon-000000.svg?logo=apple&logoColor=white)](https://github.com/Gabrlie/RoveTerm/releases/latest) [![macOS Intel x64](https://img.shields.io/badge/DMG-Intel%20x64-374151.svg?logo=apple&logoColor=white)](https://github.com/Gabrlie/RoveTerm/releases/latest) [![macOS Universal](https://img.shields.io/badge/DMG-Universal-00A9E0.svg?logo=apple&logoColor=white)](https://github.com/Gabrlie/RoveTerm/releases/latest) | ✅ 应用内签名更新（`.app.tar.gz`） |
 | **Windows** | [![Windows x64](https://img.shields.io/badge/Setup-x64-2d7d9a.svg?logo=windows&logoColor=white)](https://github.com/Gabrlie/RoveTerm/releases/latest) [![Windows ARM64](https://img.shields.io/badge/Setup-ARM64-67b7d1.svg?logo=windows&logoColor=white)](https://github.com/Gabrlie/RoveTerm/releases/latest) | ✅ 应用内签名更新（NSIS `.exe`） |
 | **Linux** | [![Linux AppImage](https://img.shields.io/badge/AppImage-x64%20%2F%20ARM64-f84e29.svg?logo=linux&logoColor=white)](https://github.com/Gabrlie/RoveTerm/releases/latest) [![Linux Debian](https://img.shields.io/badge/DebPackage-x64%20%2F%20ARM64-FF9966.svg?logo=debian&logoColor=white)](https://github.com/Gabrlie/RoveTerm/releases/latest) [![Linux RPM](https://img.shields.io/badge/RpmPackage-x64%20%2F%20ARM64-F1B42F.svg?logo=redhat&logoColor=white)](https://github.com/Gabrlie/RoveTerm/releases/latest) | ✅ AppImage 应用内签名更新 |
-| **Android** | [![Android APK](https://img.shields.io/badge/APK-ARMv8-168039.svg?logo=android&logoColor=white)](https://github.com/Gabrlie/RoveTerm/releases/latest) | 🚧 检测与校验清单已就绪（见路线图） |
+| **Android** | [![Android APK](https://img.shields.io/badge/APK-ARMv8-168039.svg?logo=android&logoColor=white)](https://github.com/Gabrlie/RoveTerm/releases/latest) | ✅ 应用内下载校验与安装（`latest-android.json`） |
 
 </div>
 
