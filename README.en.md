@@ -27,11 +27,11 @@ Instead of bouncing across separate terminal windows, SFTP apps, VPN clients, mo
 
 - 🚀 **Lightweight Native Architecture** - Powered by a Rust plugin core, Tauri 2, and Svelte 5 with zero heavy Electron overhead and optional WebGL terminal rendering
 - 🪟 **VSCode-Style Workspace** - Multi-tab groups, arbitrary horizontal/vertical splits, drag-and-drop tab transfers without dropping live sessions, and automatic workspace restore
-- 🔌 **Multiplexed SSH Engine** - Terminals, SFTP, and live telemetry share one SSH connection per host; supports multi-hop jump hosts (`ProxyJump` import), HTTP/SOCKS5 proxies, and strict host-key verification
+- 🔌 **Multiplexed SSH & Shell Options** - Terminals, SFTP, and live telemetry share one SSH connection per host; supports multi-hop jump hosts (`ProxyJump` import), HTTP/SOCKS5 proxies, strict host-key verification, plus per-host startup commands, environment variables, streaming character encodings (UTF-8, GB18030, Big5, Shift_JIS, etc.), and direct `tmux` session/window entry
 - 🌐 **Embedded Tailscale Engine** - Built-in userspace `tailscale-rs` on both desktop and mobile with no external daemon or mobile VPN permissions required: peer device dialog, batch latency probes, **Direct vs. DERP relay region** badges, and one-click host route conversion
 - 📂 **SFTP & Workspace Code Editor** - Drag-and-drop transfer queue with conflict prompts; double-click text/config files to edit in built-in CodeMirror 6 tabs beside terminals, or edit externally via the OS default app with auto-upload on save
 - 🔀 **Port Forwarding Manager** - Saved local (`-L`), remote (`-R`), and dynamic SOCKS5 (`-D`) rules per host with auto-start on connect and live active connection counts
-- 📊 **Live Server Status & Terminal Mini Bar** - Per-core CPU charts, memory/swap, interface throughput, disk usage, and a customizable bottom status bar on remote terminals
+- 📊 **Live Telemetry, Process & Port Inspector** - Overview, Processes, and Ports views inside the status panel for both SSH hosts and desktop local terminals: per-core CPU charts, memory/swap, interface throughput, disk usage, live process ranking with confirmed `SIGTERM`/`SIGKILL`, listening port lookup with jump-to-process, and a customizable terminal mini status bar
 - 🤖 **AI Assistant & Local ACP Agents** - Built-in providers (OpenAI, Anthropic, DeepSeek, OpenRouter, Ollama, and compatible APIs) alongside local ACP agents (Codex, Claude Code, custom commands), plus an opt-in MCP server bridge
 - 🧭 **Fleet Ops Lead & Scheduled Checks** - Concurrent multi-host task orchestration with a dedicated sub-agent panel, durable checkpoints, automatic result summaries, scheduled runs, and local risk-based approvals
 - 🔐 **Per-Field Encryption & E2EE Sync** - OS Keychain master keys with XChaCha20-Poly1305 per-field encryption, a built-in Key Library, and end-to-end encrypted multi-device sync via local folder or WebDAV
@@ -42,7 +42,7 @@ Instead of bouncing across separate terminal windows, SFTP apps, VPN clients, mo
 
 - [x] **Update Checking & Signed In-App Updater** - Desktop `tauri-plugin-updater` minisign verification, GitHub Releases fallback, and `latest-android.json` manifest
 - [ ] 🐳 **Docker Management** - Start/stop local & remote containers, live log streaming, one-click container `exec` shells, image/volume/network inspection, and Compose stack views
-- [ ] 🧵 **Process & Network / Port Thread Inspector** - Live process tree, per-thread CPU & memory breakdown, listening port lookup, and active TCP/UDP socket tracing
+- [x] 🧵 **Process & Network / Port Inspector** - Live process ranking, command & thread/memory inspection, listening port & active socket lookup with jump-to-process, and confirmed `SIGTERM`/`SIGKILL` for both SSH hosts and desktop local terminals
 - [x] 📱 **Android & iOS Mobile Polish** - Native 3-tab shell, 2×7 touch shortcut grid, Android Keystore / iOS Keychain biometric unlock, mobile SFTP/editor & native share/export, in-app APK SHA-256 verification & native installer, and built-in userspace Tailscale on mobile
 - [ ] ☁️ **More Sync Backends & Distribution Channels** - Graphical onboarding for S3 / Gist sync backends alongside Homebrew, Winget, AUR, and Flatpak packaging
 

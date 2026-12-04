@@ -44,6 +44,7 @@ import link from 'lucide-static/icons/link.svg?raw';
 import clear from 'lucide-static/icons/eraser.svg?raw';
 import forwards from 'lucide-static/icons/arrow-left-right.svg?raw';
 import play from 'lucide-static/icons/play.svg?raw';
+import pause from 'lucide-static/icons/pause.svg?raw';
 import stop from 'lucide-static/icons/square.svg?raw';
 import warning from 'lucide-static/icons/triangle-alert.svg?raw';
 import settings from 'lucide-static/icons/settings.svg?raw';
@@ -157,6 +158,7 @@ export const icons = {
   clear,
   forwards,
   play,
+  pause,
   stop,
   warning,
   settings,

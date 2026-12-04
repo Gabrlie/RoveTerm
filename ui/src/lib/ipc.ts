@@ -1018,6 +1018,62 @@ export function serverStats(source: StatsSource): Promise<ServerStats> {
   });
 }
 
+export interface ProcessEntry {
+  pid: number;
+  ppid: number;
+  user: string;
+  cpu_percent: number;
+  mem_percent: number;
+  rss_bytes: number;
+  threads: number;
+  state: string;
+  elapsed: string;
+  name: string;
+  cmdline: string;
+}
+
+export interface PortEntry {
+  protocol: string;
+  local_addr: string;
+  local_port: number;
+  remote_addr: string | null;
+  remote_port: number | null;
+  state: string;
+  pid: number | null;
+  process_name: string | null;
+}
+
+export type PortsNote = 'partial_permissions' | 'tool_unavailable';
+
+export interface ProcessSnapshot {
+  captured_at_ms: number;
+  total_processes: number;
+  processes: ProcessEntry[];
+  ports: PortEntry[];
+  ports_note?: PortsNote;
+}
+
+export type KillSignal = 'term' | 'kill';
+
+function monitorArgs(source: StatsSource): { hostId: HostId | null; address: string | null; local: boolean } {
+  if ('kind' in source && source.kind === 'local') {
+    return { hostId: null, address: null, local: true };
+  }
+  return {
+    hostId: 'hostId' in source ? source.hostId : null,
+    address: 'address' in source ? source.address : null,
+    local: false,
+  };
+}
+
+export function serverProcesses(source: StatsSource): Promise<ProcessSnapshot> {
+  return invoke('server_processes', monitorArgs(source));
+}
+
+export function serverKillProcess(source: StatsSource, pid: number, signal: KillSignal): Promise<void> {
+  return invoke('server_kill_process', { ...monitorArgs(source), pid, signal });
+}
+
 // Snippets
 
 export interface Snippet {

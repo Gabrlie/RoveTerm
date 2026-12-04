@@ -1,7 +1,20 @@
 <script lang="ts">
   import Icon from '../ui/Icon.svelte';
   import CoreChart from './CoreChart.svelte';
-  import type { SessionId, StatsSource } from '../ipc';
+  import ProcessList from './ProcessList.svelte';
+  import PortList from './PortList.svelte';
+  import { ask } from '../ui/confirm.svelte';
+  import { notify } from '../ui/toast.svelte';
+  import {
+    isCommandError,
+    serverKillProcess,
+    serverProcesses,
+    type KillSignal,
+    type ProcessEntry,
+    type ProcessSnapshot,
+    type SessionId,
+    type StatsSource,
+  } from '../ipc';
   import { errorText, t } from '../i18n';
   import { formatSize } from '../files/format';
   import { prefs } from '../settings/prefs.svelte';
@@ -9,11 +22,20 @@
 
   let { source, visible, session = null }: { source: StatsSource | null; visible: boolean; session?: SessionId | null } = $props();
 
+  type StatusTab = 'overview' | 'processes' | 'ports';
+  let tab = $state<StatusTab>('overview');
+  let paused = $state(false);
+  let focusedPid = $state<number | null>(null);
+  let processSnapshot = $state<ProcessSnapshot | null>(null);
+  let processLoading = $state(false);
+  let processError = $state<string | null>(null);
+  let killingPid = $state<number | null>(null);
+
   const INTERFACES_SHOWN = 6;
   const isLocal = $derived(!!source && 'kind' in source && source.kind === 'local');
   const settings = $derived(prefs.value.status);
   const showCards = $derived(settings.show_system || settings.show_cpu || settings.show_memory || settings.show_network || settings.show_disks);
-  const sampling = observeServerStats(() => visible && showCards ? source : null, () => session);
+  const sampling = observeServerStats(() => visible && tab === 'overview' && showCards ? source : null, () => session);
   const { stats, cpu, coreHistory, rates } = $derived(sampling.state);
   const problem = $derived(sampling.state.problem === 'monitor.unsupported'
     ? t('status.unsupported')
@@ -22,6 +44,89 @@
   const showCores = $derived(settings.cpu_display === 'per_core' ||
     (settings.cpu_display === 'auto' && (stats?.cpus.length ?? 0) <= 8));
   let showAllInterfaces = $state(false);
+
+  let procGeneration = 0;
+  let procInFlight = false;
+  let procTimer: ReturnType<typeof setTimeout> | undefined;
+
+  async function sampleProcesses(target: StatsSource, generation: number): Promise<void> {
+    if (procInFlight) return;
+    procInFlight = true;
+    if (!processSnapshot) processLoading = true;
+    try {
+      const next = await serverProcesses(target);
+      if (generation !== procGeneration) return;
+      processSnapshot = next;
+      processError = null;
+    } catch (caught) {
+      if (generation !== procGeneration) return;
+      const code = isCommandError(caught) ? caught.code : 'unknown';
+      if (code === 'ssh.not_connected') processSnapshot = null;
+      processError = errorText(caught);
+    } finally {
+      procInFlight = false;
+      if (generation === procGeneration) {
+        processLoading = false;
+        if (!paused && visible && (tab === 'processes' || tab === 'ports') && source === target) {
+          const delayMs = Math.max(3, prefs.value.status.interval_secs) * 1000;
+          procTimer = setTimeout(() => void sampleProcesses(target, generation), delayMs);
+        }
+      }
+    }
+  }
+
+  $effect(() => {
+    const active = visible && (tab === 'processes' || tab === 'ports');
+    const target = active ? source : null;
+    const isPaused = paused;
+    void session;
+    void prefs.value.status.interval_secs;
+    clearTimeout(procTimer);
+    procGeneration += 1;
+    const generation = procGeneration;
+    if (!target) return;
+    if (!isPaused || !processSnapshot) {
+      void sampleProcesses(target, generation);
+    }
+    return () => {
+      clearTimeout(procTimer);
+      procGeneration += 1;
+    };
+  });
+
+  function refreshProcesses(): void {
+    if (!source) return;
+    clearTimeout(procTimer);
+    procGeneration += 1;
+    void sampleProcesses(source, procGeneration);
+  }
+
+  function jumpToPid(pid: number): void {
+    focusedPid = pid;
+    tab = 'processes';
+  }
+
+  async function killProcess(proc: ProcessEntry, signal: KillSignal): Promise<void> {
+    if (!source || proc.pid < 2) return;
+    const isKill = signal === 'kill';
+    const confirmed = await ask({
+      title: t(isKill ? 'process.confirmKillTitle' : 'process.confirmTermTitle'),
+      message: t(isKill ? 'process.confirmKillBody' : 'process.confirmTermBody', { name: proc.name, pid: proc.pid }),
+      confirmLabel: t(isKill ? 'process.forceKill' : 'process.terminate'),
+      danger: true,
+    });
+    if (!confirmed) return;
+    killingPid = proc.pid;
+    try {
+      await serverKillProcess(source, proc.pid, signal);
+      notify(t('process.signalSent', { signal: isKill ? 'SIGKILL' : 'SIGTERM', name: proc.name, pid: proc.pid }), 'success');
+      setTimeout(() => refreshProcesses(), 250);
+    } catch (caught) {
+      notify(errorText(caught), 'error');
+    } finally {
+      killingPid = null;
+    }
+  }
 
   function percent(used: number, total: number): number {
     return total > 0 ? Math.min(100, (used / total) * 100) : 0;
@@ -59,7 +164,65 @@
 </script>
 
 <div class="status">
-  {#if !showCards}
+  {#if source}
+    <div class="segments" role="tablist" aria-label={t('status.title')}>
+      <button
+        type="button"
+        role="tab"
+        class="segment"
+        class:active={tab === 'overview'}
+        aria-selected={tab === 'overview'}
+        onclick={() => (tab = 'overview')}
+      >
+        {t('status.tab.overview')}
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="segment"
+        class:active={tab === 'processes'}
+        aria-selected={tab === 'processes'}
+        onclick={() => (tab = 'processes')}
+      >
+        {t('status.tab.processes')}
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="segment"
+        class:active={tab === 'ports'}
+        aria-selected={tab === 'ports'}
+        onclick={() => (tab = 'ports')}
+      >
+        {t('status.tab.ports')}
+      </button>
+    </div>
+  {/if}
+
+  {#if tab === 'processes' && source}
+    <ProcessList
+      snapshot={processSnapshot}
+      loading={processLoading}
+      error={processError}
+      {paused}
+      {focusedPid}
+      {killingPid}
+      ontogglepause={() => (paused = !paused)}
+      onrefresh={refreshProcesses}
+      onkill={(proc, signal) => void killProcess(proc, signal)}
+      onclearfocus={() => (focusedPid = null)}
+    />
+  {:else if tab === 'ports' && source}
+    <PortList
+      snapshot={processSnapshot}
+      loading={processLoading}
+      error={processError}
+      {paused}
+      ontogglepause={() => (paused = !paused)}
+      onrefresh={refreshProcesses}
+      onselectpid={jumpToPid}
+    />
+  {:else if !showCards}
     <p class="muted">{t('status.cardsHidden')}</p>
   {:else if problem && !stats}
     <p class="muted">{problem}</p>
@@ -236,6 +399,40 @@
     padding: var(--space-2);
     font-size: var(--text-footnote);
     color: var(--fg);
+  }
+  .segments {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 2px;
+    padding: 2px;
+    border-radius: var(--radius-md);
+    background: var(--fill);
+  }
+  .segment {
+    min-width: 0;
+    height: 26px;
+    padding: 0 var(--space-2);
+    border: none;
+    border-radius: calc(var(--radius-md) - 2px);
+    background: transparent;
+    color: var(--fg-muted);
+    font: inherit;
+    font-size: var(--text-footnote);
+    font-weight: 500;
+    cursor: pointer;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+  }
+  .segment:hover {
+    color: var(--fg);
+  }
+  .segment.active {
+    background: var(--surface-raised);
+    color: var(--fg);
+    font-weight: 600;
+    box-shadow: 0 0 0 0.5px var(--separator), var(--shadow-sm);
   }
   .card {
     display: flex;
@@ -424,6 +621,10 @@
       gap: 12px;
       padding: 12px var(--m-page-x, 16px) 24px;
       font-size: calc(13.5px * var(--ui-scale));
+    }
+    .segment {
+      height: 32px;
+      font-size: calc(13px * var(--ui-scale));
     }
     .card {
       gap: 8px;
