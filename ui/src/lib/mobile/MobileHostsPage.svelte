@@ -1,6 +1,7 @@
 <script lang="ts">
   import { forwardStatuses } from '../forwards/forwards.svelte';
   import HostIcon from '../hosts/HostIcon.svelte';
+  import { groupHosts, hasNamedGroups } from '../hosts/grouping';
   import { hostMenuItems, type HostMenuHandlers } from '../hosts/hostMenu';
   import { hosts } from '../hosts/hosts.svelte';
   import { hostSubtitle } from '../hosts/route';
@@ -34,12 +35,8 @@
   let query = $state('');
   let menu = $state<{ host: HostEntry; x: number; y: number } | null>(null);
 
-  const visibleHosts = $derived.by(() => {
-    const needle = query.trim().toLowerCase();
-    return hosts.items
-      .filter((host) => !needle || [host.name, host.hostname, host.username, host.group ?? '', ...host.tags].join(' ').toLowerCase().includes(needle))
-      .sort((a, b) => (b.last_connected_at ?? 0) - (a.last_connected_at ?? 0) || a.name.localeCompare(b.name));
-  });
+  const sections = $derived(groupHosts(hosts.items, query));
+  const groupedView = $derived(hasNamedGroups(sections));
   const backgroundTarget = $derived(backgroundTerminal?.target);
   const backgroundHost = $derived(backgroundTarget?.kind === 'ssh' ? hosts.find(backgroundTarget.hostId) : undefined);
   const conversionCandidates = $derived(
@@ -155,29 +152,46 @@
           <span class="trailing"><Icon name="chevron" size={16} /></span>
         </button>
       </div>
-      {#if visibleHosts.length > 0}
-        <div class="form-group">
-          {#each visibleHosts as host (host.id)}
-            {@const count = forwardStatuses.running(host.id)}
-            <div class="host-row">
-              <button type="button" class="row" onclick={() => onconnect(host)}>
-                <HostIcon os={host.os} size={32} />
-                <span class="copy">
-                  <span class="name">
-                    <strong>{host.name}</strong>
-                    {#if count > 0}<span class="badge" title={t('host.forwards')} role="img" aria-label={t('mobile.tools.activeCount', { n: count })}>{count}</span>{/if}
-                  </span>
-                  <small>{hostSubtitle(host)} · {lastSeen(host)}</small>
-                </span>
-              </button>
-              <div class="row-action">
-                <IconButton icon="more" label={t('host.more')} active={menu?.host.id === host.id} onclick={(event) => showMenu(event, host)} />
-              </div>
+      {#snippet hostRow(host: HostEntry)}
+        {@const count = forwardStatuses.running(host.id)}
+        <div class="host-row">
+          <button type="button" class="row" onclick={() => onconnect(host)}>
+            <HostIcon os={host.os} size={32} />
+            <span class="copy">
+              <span class="name">
+                <strong>{host.name}</strong>
+                {#if count > 0}<span class="badge" title={t('host.forwards')} role="img" aria-label={t('mobile.tools.activeCount', { n: count })}>{count}</span>{/if}
+              </span>
+              <small>{hostSubtitle(host)} · {lastSeen(host)}</small>
+            </span>
+          </button>
+          <div class="row-action">
+            <IconButton icon="more" label={t('host.more')} active={menu?.host.id === host.id} onclick={(event) => showMenu(event, host)} />
+          </div>
+        </div>
+      {/snippet}
+      {#if sections.length === 0}
+        <p class="no-match">{t('host.noMatch')}</p>
+      {:else if groupedView}
+        {#each sections as section (section.group ?? '__ungrouped__')}
+          <section class="group-section">
+            <h2 class="group-heading">
+              <span>{section.group ?? t('host.ungrouped')}</span>
+              <span class="group-count">{section.hosts.length}</span>
+            </h2>
+            <div class="form-group">
+              {#each section.hosts as host (host.id)}
+                {@render hostRow(host)}
+              {/each}
             </div>
+          </section>
+        {/each}
+      {:else}
+        <div class="form-group">
+          {#each sections[0]?.hosts ?? [] as host (host.id)}
+            {@render hostRow(host)}
           {/each}
         </div>
-      {:else}
-        <p class="no-match">{t('host.noMatch')}</p>
       {/if}
     {:else}
       <div class="empty">
@@ -356,6 +370,33 @@
     display: flex;
     align-items: stretch;
     min-width: 0;
+  }
+  .group-section {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .group-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+    margin: 0;
+    padding: 0 6px;
+    color: var(--fg-muted);
+    font-size: calc(12px * var(--ui-scale));
+    font-weight: 600;
+  }
+  .group-heading span:first-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .group-count {
+    flex: none;
+    color: var(--fg-subtle);
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
   }
   .host-row + .host-row {
     box-shadow: inset 0 0.5px 0 var(--separator);

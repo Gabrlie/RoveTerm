@@ -6,6 +6,8 @@
   import { onMount } from 'svelte';
   import { hostCreate, hostNotesGet, hostNotesSet, hostUpdate, type AuthMethod, type HostDraft, type HostEntry, type HostRoute, type Secret } from '../ipc';
   import { errorText, t } from '../i18n';
+  import GroupCombobox from './GroupCombobox.svelte';
+  import { existingHostGroups } from './grouping';
   import { hosts } from './hosts.svelte';
 
   import { keys } from '../keys/keys.svelte';
@@ -36,6 +38,7 @@
   const imported = prefill;
   let name = $state(initial?.name ?? imported?.name ?? '');
   let group = $state(initial?.group ?? '');
+  const groupOptions = $derived(existingHostGroups(hosts.items));
   let hostname = $state(initial?.hostname ?? imported?.hostname ?? '');
   let port = $state(initial?.port ?? 22);
   let username = $state(initial?.username ?? imported?.username ?? 'root');
@@ -256,7 +259,7 @@
     <label>{t('host.username')}<input bind:value={username} required autocomplete="off" spellcheck="false" /></label>
     <div class="row">
       <label>{t('host.name')}<input bind:value={name} placeholder={hostname} autocomplete="off" /></label>
-      <label>{t('host.group')}<input bind:value={group} autocomplete="off" /></label>
+      <label>{t('host.group')}<GroupCombobox bind:value={group} options={groupOptions} placeholder={t('host.groupPlaceholder')} /></label>
     </div>
     <label
       >{t('host.auth')}

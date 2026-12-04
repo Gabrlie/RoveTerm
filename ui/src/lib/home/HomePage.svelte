@@ -1,7 +1,9 @@
 <script lang="ts">
   // The home tab: saved hosts as cards, most recently connected first, plus the ways to start
   // something new.
+  import { SvelteSet } from 'svelte/reactivity';
   import HostIcon from '../hosts/HostIcon.svelte';
+  import { groupHosts, hasNamedGroups } from '../hosts/grouping';
   import Icon from '../ui/Icon.svelte';
   import IconButton from '../ui/IconButton.svelte';
   import { hosts } from '../hosts/hosts.svelte';
@@ -38,6 +40,12 @@
   let { onconnect, onfiles, onforwards, onedit, onquick, onlocal, onnotice, onaction, onfleet, onfleetresume }: Props = $props();
   let query = $state('');
   let menu = $state<{ x: number; y: number; items: MenuItem[] } | null>(null);
+  const collapsedGroups = new SvelteSet<string>();
+
+  function toggleGroup(key: string): void {
+    if (collapsedGroups.has(key)) collapsedGroups.delete(key);
+    else collapsedGroups.add(key);
+  }
 
   /** Actions offered when right-clicking empty space. */
   const PAGE_ACTIONS = (['host.new', 'host.quickConnect', 'host.import', 'tab.newLocal'] satisfies ActionId[])
@@ -86,16 +94,10 @@
     menu = { x: event.clientX, y: event.clientY, items };
   }
 
-  /** Hosts matching `query`, recently connected first, then never-connected hosts by name. */
-  const sorted = $derived(
-    [...hosts.items]
-      .filter((host) => {
-        const needle = query.trim().toLowerCase();
-        if (!needle) return true;
-        return [host.name, host.hostname, host.username, host.group ?? '', ...host.tags].join(' ').toLowerCase().includes(needle);
-      })
-      .sort((a: HostEntry, b: HostEntry) => (b.last_connected_at ?? 0) - (a.last_connected_at ?? 0) || a.name.localeCompare(b.name)),
-  );
+  /** Hosts matching `query`, grouped by `group`, recently connected first within each group. */
+  const sections = $derived(groupHosts(hosts.items, query));
+  const groupedView = $derived(hasNamedGroups(sections));
+  const searching = $derived(query.trim().length > 0);
 
   /** "3 minutes ago"-style text, or a "never connected" note. */
   function lastSeen(host: HostEntry): string {
@@ -168,54 +170,89 @@
         {/if}
       </section>
     {/if}
-    <h2 class="section-label">{t('home.hosts')}</h2>
-    <div class="grid">
-      {#each sorted as host (host.id)}
-        <div
-          class="card"
-          role="button"
-          tabindex="0"
-          onclick={() => onconnect(host)}
-          onkeydown={(event) => event.target === event.currentTarget && event.key === 'Enter' && onconnect(host)}
-          oncontextmenu={(event) => hostMenu(event, host)}
-          title={hostAddress(host)}
-        >
-          <HostIcon os={host.os} size={28} />
-          <div class="text">
-            <span class="name">
-              <span class="label">{host.name}</span>
-              {#if forwardStatuses.running(host.id) > 0}<span class="forwarding"><Icon name="forwards" size={11} />{forwardStatuses.running(host.id)}</span>{/if}
-            </span>
-            <span class="address">{hostSubtitle(host)}<span class="seen">{` · ${lastSeen(host)}`}</span></span>
-          </div>
-          <div class="actions">
-            <IconButton
-              icon="files"
-              label={t('host.openFiles')}
-              small
-              onclick={(event) => {
-                event.stopPropagation();
-                onfiles(host);
-              }}
-            />
-            <IconButton
-              icon="edit"
-              label={t('host.edit')}
-              small
-              onclick={(event) => {
-                event.stopPropagation();
-                onedit(host);
-              }}
-            />
-          </div>
-          <div class="touch-actions">
-            <IconButton icon="more" label={t('host.more')} onclick={(event) => hostMenu(event, host)} />
-          </div>
+    {#snippet hostCard(host: HostEntry)}
+      <div
+        class="card"
+        role="button"
+        tabindex="0"
+        onclick={() => onconnect(host)}
+        onkeydown={(event) => event.target === event.currentTarget && event.key === 'Enter' && onconnect(host)}
+        oncontextmenu={(event) => hostMenu(event, host)}
+        title={hostAddress(host)}
+      >
+        <HostIcon os={host.os} size={28} />
+        <div class="text">
+          <span class="name">
+            <span class="label">{host.name}</span>
+            {#if forwardStatuses.running(host.id) > 0}<span class="forwarding"><Icon name="forwards" size={11} />{forwardStatuses.running(host.id)}</span>{/if}
+          </span>
+          <span class="address">{hostSubtitle(host)}<span class="seen">{` · ${lastSeen(host)}`}</span></span>
         </div>
-      {:else}
+        <div class="actions">
+          <IconButton
+            icon="files"
+            label={t('host.openFiles')}
+            small
+            onclick={(event) => {
+              event.stopPropagation();
+              onfiles(host);
+            }}
+          />
+          <IconButton
+            icon="edit"
+            label={t('host.edit')}
+            small
+            onclick={(event) => {
+              event.stopPropagation();
+              onedit(host);
+            }}
+          />
+        </div>
+        <div class="touch-actions">
+          <IconButton icon="more" label={t('host.more')} onclick={(event) => hostMenu(event, host)} />
+        </div>
+      </div>
+    {/snippet}
+
+    {#if sections.length === 0}
+      <h2 class="section-label">{t('home.hosts')}</h2>
+      <div class="grid">
         <p class="muted">{t('host.noMatch')}</p>
-      {/each}
-    </div>
+      </div>
+    {:else if groupedView}
+      <div class="groups">
+        {#each sections as section (section.group ?? '__ungrouped__')}
+          {@const key = section.group ?? '__ungrouped__'}
+          {@const collapsed = !searching && collapsedGroups.has(key)}
+          <section class="group-section">
+            <button
+              type="button"
+              class="group-toggle"
+              aria-expanded={!collapsed}
+              onclick={() => toggleGroup(key)}
+            >
+              <Icon name={collapsed ? 'chevron' : 'chevronDown'} size={13} />
+              <span class="group-title">{section.group ?? t('host.ungrouped')}</span>
+              <span class="group-count">{section.hosts.length}</span>
+            </button>
+            {#if !collapsed}
+              <div class="grid">
+                {#each section.hosts as host (host.id)}
+                  {@render hostCard(host)}
+                {/each}
+              </div>
+            {/if}
+          </section>
+        {/each}
+      </div>
+    {:else}
+      <h2 class="section-label">{t('home.hosts')}</h2>
+      <div class="grid">
+        {#each sections[0]?.hosts ?? [] as host (host.id)}
+          {@render hostCard(host)}
+        {/each}
+      </div>
+    {/if}
   {/if}
 </div>
 
@@ -276,6 +313,56 @@
     max-width: 1100px;
     margin: 0 auto var(--space-3);
   }
+  .groups {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-5);
+    max-width: 1100px;
+    margin: 0 auto;
+  }
+  .group-section {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+  }
+  .group-toggle {
+    display: inline-flex;
+    align-items: center;
+    align-self: flex-start;
+    gap: var(--space-1);
+    min-width: 0;
+    max-width: 100%;
+    height: auto;
+    padding: 2px var(--space-2) 2px 2px;
+    border: none;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: var(--fg-muted);
+    font: inherit;
+    font-size: var(--text-footnote);
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+  }
+  .group-toggle:hover {
+    background: var(--fill-hover);
+    color: var(--fg);
+  }
+  .group-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .group-count {
+    flex: none;
+    padding: 0 6px;
+    border-radius: var(--radius-pill);
+    background: var(--fill);
+    color: var(--fg-subtle);
+    font-size: var(--text-caption);
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+  }
   .conversion-banner {
     max-width: 1100px;
     margin: 0 auto var(--space-4);
@@ -295,6 +382,7 @@
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
     gap: var(--space-2);
+    width: 100%;
     max-width: 1100px;
     margin: 0 auto;
   }
