@@ -11,6 +11,8 @@
 - `snapshot` 只读取回放缓冲，不影响当前 sink（供 AI 读取终端内容）。
 - 会话结束后仍保留在表中，直到调用 `close`；`TerminalSession::close` 是幂等的。
 
+- 桌面和 SSH 监控共用进程、套接字快照和信号类型。字段语义见 [进程与端口](../../docs/subsystems/session.md#进程与端口)。
+
 ## 配置（`[plugin.session]`）
 
 | 键 | 默认值 | 范围 | 含义 |

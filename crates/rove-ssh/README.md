@@ -28,6 +28,8 @@ SSH Provider：认证、host key 校验，打开 PTY shell channel，`FileSystem
 - `SshConnection::exec` 运行命令并收集有上限的输出；`generate_key`、`describe_key`、`authorize_command` 用于密钥库与公钥安装；`sample_server` 采样 Linux 服务器状态（只读）；`hop_latency` 测量经跳板机时每一段的延迟。`probe_os` 读取 os-release（或 uname）识别服务器系统。
 - `parse_quick_connect` 解析快速连接字符串；`parse_ssh_config` 解析 OpenSSH 客户端配置；`import_ssh_config` 把配置中的主机写入 vault，跳过用户名、主机名、端口都相同的已有主机。
 
+- `sample_processes` 和 `kill_process` 通过已有连接查询远端进程与端口、发送进程信号。远端工具和权限见 [进程与端口检查](../../docs/subsystems/ssh.md#进程与端口检查)。
+
 ## 配置（`[plugin.ssh]`）
 
 | 键 | 默认值 | 范围 | 含义 |

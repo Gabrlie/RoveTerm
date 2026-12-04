@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use rove_session::{CpuTimes, Disk, NetInterface, ServerStats};
+use rove_session::{CpuTimes, Disk, KillSignal, NetInterface, ProcessSnapshot, ServerStats};
 use sysinfo::{Disks, Networks, System};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
@@ -34,6 +34,18 @@ impl LocalMonitor {
     /// Creates a monitor that refreshes on demand.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Refreshes process counters and samples sockets visible to the current user.
+    pub fn sample_processes(&self) -> ProcessSnapshot {
+        let processes = crate::process::refresh(&mut self.state.lock().sys);
+        let (ports, note) = crate::process::ports(&processes);
+        ProcessSnapshot::new(0, processes, ports, note)
+    }
+
+    /// Refreshes the requested PID before delivering the signal as the current user.
+    pub fn kill_process(&self, pid: u32, signal: KillSignal) -> Result<(), String> {
+        crate::process::kill_process(&mut self.state.lock().sys, pid, signal)
     }
 
     /// Returns a status sample, reusing samples less than 250 ms old.

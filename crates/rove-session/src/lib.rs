@@ -18,7 +18,12 @@ pub use manager::{
     OpenedTerminal, OutputChunk, OutputSink, SessionClosed, SessionConfig, SessionExited,
     SessionManager, SessionOpened, SessionSummary,
 };
-pub use monitor::{CpuTimes, Disk, NetInterface, ServerStats};
+#[doc(hidden)]
+pub use monitor::PortOutput;
+pub use monitor::{
+    CpuTimes, Disk, KillSignal, NetInterface, PortEntry, PortsNote, ProcessEntry, ProcessSnapshot,
+    ServerStats,
+};
 pub use types::{ExitStatus, SessionId, SessionInfo, SessionKind, TermSize, TerminalOutput};
 
 /// Control handle of one terminal, implemented by each provider.

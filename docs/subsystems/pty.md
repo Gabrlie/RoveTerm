@@ -29,3 +29,5 @@ shell 的环境变量额外设置 `TERM=xterm-256color`、`COLORTERM=truecolor`�
 ## 本机状态
 
 `LocalMonitor::sample` 在 macOS、Linux 和 Windows 上采集 CPU、内存、系统、磁盘和网卡数据，并返回与 SSH 主机共用的 `ServerStats`。首次采样建立 CPU 基线，后续采样用累加计数表示 CPU 使用率。完成采样后的 250 毫秒内复用该样本。本机样本的链路延迟列表为空。
+
+`LocalMonitor::sample_processes` 复用进程 CPU 采样状态。套接字分别由 macOS 的 `lsof`、Linux 的 `ss`（后备为 `netstat`）和 Windows 的 `netstat` 提供。`kill_process` 在刷新目标 PID 后发送信号，拒绝 PID 0 和 1。Windows 支持 `kill` 信号。

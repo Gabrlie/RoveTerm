@@ -11,6 +11,7 @@ mod keys;
 mod monitor;
 mod os;
 mod pool;
+mod process;
 mod progress;
 mod proxy;
 mod sftp;
@@ -40,8 +41,12 @@ pub use keys::{
 };
 pub use monitor::sample as sample_server;
 pub use os::probe as probe_os;
+pub use process::{kill_process, sample as sample_processes};
 pub use progress::{AuthKind, ConnectStep, Progress};
-pub use rove_session::{CpuTimes, Disk, NetInterface, ServerStats};
+pub use rove_session::{
+    CpuTimes, Disk, KillSignal, NetInterface, PortEntry, PortsNote, ProcessEntry, ProcessSnapshot,
+    ServerStats,
+};
 pub use sftp::SftpFs;
 pub use shell_options::ShellOptions;
 pub use sshconfig::{

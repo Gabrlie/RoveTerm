@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use rove_session::ServerStats;
+use rove_session::{KillSignal, ProcessSnapshot, ServerStats};
 use rove_ssh::sample_server;
 use tauri::State;
 
@@ -118,6 +118,117 @@ pub async fn server_stats(
     })
 }
 
+/// Samples processes and sockets on the local desktop or a live SSH host.
+#[tauri::command]
+pub async fn server_processes(
+    state: State<'_, AppState>,
+    host_id: Option<String>,
+    address: Option<String>,
+    local: Option<bool>,
+) -> Result<ProcessSnapshot, CommandError> {
+    let target = monitor_target(host_id.as_deref(), address.as_deref(), local)?;
+    if target == MonitorTarget::Local {
+        #[cfg(desktop)]
+        {
+            let monitor = state.local_monitor.clone();
+            return local_process_task(move || monitor.sample_processes()).await;
+        }
+        #[cfg(mobile)]
+        return Err(local_process_unsupported());
+    }
+    let connection = live_process_connection(&state, target).await?;
+    Ok(
+        tokio::time::timeout(SAMPLE_TIMEOUT, rove_ssh::sample_processes(&connection))
+            .await
+            .map_err(|_| CommandError::new("ssh.timeout", "process sampling timed out"))??,
+    )
+}
+
+/// Signals a process on the local desktop or a live SSH host.
+#[tauri::command]
+pub async fn server_kill_process(
+    state: State<'_, AppState>,
+    host_id: Option<String>,
+    address: Option<String>,
+    local: Option<bool>,
+    pid: u32,
+    signal: KillSignal,
+) -> Result<(), CommandError> {
+    validate_signal_pid(pid)?;
+    let target = monitor_target(host_id.as_deref(), address.as_deref(), local)?;
+    if target == MonitorTarget::Local {
+        #[cfg(desktop)]
+        {
+            let monitor = state.local_monitor.clone();
+            return local_process_task(move || monitor.kill_process(pid, signal))
+                .await?
+                .map_err(|message| CommandError::new("monitor.kill_failed", message));
+        }
+        #[cfg(mobile)]
+        return Err(local_process_unsupported());
+    }
+    let connection = live_process_connection(&state, target).await?;
+    Ok(tokio::time::timeout(
+        SAMPLE_TIMEOUT,
+        rove_ssh::kill_process(&connection, pid, signal),
+    )
+    .await
+    .map_err(|_| CommandError::new("ssh.timeout", "process signal timed out"))??)
+}
+
+fn validate_signal_pid(pid: u32) -> Result<(), CommandError> {
+    if pid < 2 {
+        return Err(CommandError::new(
+            "input.invalid",
+            "refusing to signal pid < 2",
+        ));
+    }
+    Ok(())
+}
+
+async fn live_process_connection(
+    state: &AppState,
+    target: MonitorTarget<'_>,
+) -> Result<std::sync::Arc<rove_ssh::SshConnection>, CommandError> {
+    let target = match target {
+        MonitorTarget::SavedHost(id) => host_target(state, &state.vault.host(id.parse()?)?)?,
+        MonitorTarget::Address(address) => quick_target(address)?,
+        MonitorTarget::Local => {
+            return Err(CommandError::new("input.invalid", "expected an SSH target"));
+        }
+    };
+    state
+        .ssh
+        .live(&target)
+        .await
+        .ok_or_else(|| CommandError::new("ssh.not_connected", "no live connection"))
+}
+
+#[cfg(desktop)]
+async fn local_process_task<T: Send + 'static>(
+    operation: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, CommandError> {
+    let mut task = tokio::task::spawn_blocking(operation);
+    match tokio::time::timeout(SAMPLE_TIMEOUT, &mut task).await {
+        Ok(result) => result.map_err(|error| CommandError::new("app.task", error.to_string())),
+        Err(_) => {
+            task.abort();
+            Err(CommandError::new(
+                "monitor.timeout",
+                "local process operation timed out",
+            ))
+        }
+    }
+}
+
+#[cfg(mobile)]
+fn local_process_unsupported() -> CommandError {
+    CommandError::new(
+        "monitor.unsupported",
+        "local process inspection is available on desktop",
+    )
+}
+
 /// Detects the operating system of saved host `id` over its live shared connection and stores it
 /// for the host's icon. Returns `None` without storing anything when no connection is open; a
 /// connected server whose system is not recognised clears the stored one.
@@ -141,6 +252,31 @@ pub async fn host_detect_os(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_signals_to_pid_zero_or_one() {
+        for pid in [0, 1] {
+            let error = validate_signal_pid(pid).unwrap_err();
+            assert_eq!(error.code, "input.invalid");
+            assert_eq!(error.message, "refusing to signal pid < 2");
+        }
+        assert!(validate_signal_pid(2).is_ok());
+    }
+
+    #[test]
+    fn deserializes_only_supported_kill_signals() {
+        assert_eq!(
+            serde_json::from_str::<KillSignal>(r#""term""#).unwrap(),
+            KillSignal::Term
+        );
+        assert_eq!(
+            serde_json::from_str::<KillSignal>(r#""kill""#).unwrap(),
+            KillSignal::Kill
+        );
+        for invalid in [r#""TERM""#, r#""HUP""#, "9", "null"] {
+            assert!(serde_json::from_str::<KillSignal>(invalid).is_err());
+        }
+    }
 
     #[test]
     fn selects_each_status_target() {

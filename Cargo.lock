@@ -5099,6 +5099,7 @@ version = "0.3.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "libc",
  "parking_lot",
  "portable-pty",
  "rove-kernel",
@@ -5107,6 +5108,7 @@ dependencies = [
  "sysinfo",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

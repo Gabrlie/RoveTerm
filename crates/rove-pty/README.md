@@ -9,6 +9,8 @@
 - 输出 channel 先交付全部输出，最后交付一个 `TerminalOutput::Exit`，随后关闭。
 - `close` 终止 shell 并释放 PTY，可以重复调用；关闭后 `write` 和 `resize` 返回 `SessionError::Closed`。
 
+- `LocalMonitor` 提供桌面进程和端口快照，以及以当前用户权限发送进程信号的接口。平台差异见 [本机状态](../../docs/subsystems/pty.md#本机状态)。
+
 ## 配置（`[plugin.pty]`）
 
 | 键 | 默认值 | 含义 |

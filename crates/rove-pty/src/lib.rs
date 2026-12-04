@@ -5,6 +5,7 @@
 //! `docs/subsystems/pty.md`.
 
 mod monitor;
+mod process;
 mod shell;
 mod terminal;
 
@@ -14,6 +15,7 @@ use rove_kernel::{Context, Disposer, KernelError, Plugin, PluginConfig};
 use serde::Deserialize;
 
 pub use monitor::LocalMonitor;
+pub use rove_session::{KillSignal, PortEntry, PortsNote, ProcessEntry, ProcessSnapshot};
 pub use shell::{LaunchSpec, LocalRequest, default_shell};
 pub use terminal::LocalTerminals;
 

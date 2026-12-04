@@ -87,6 +87,10 @@
 - 应用命令 `server_stats(host_id | address)` 只使用已有的共享连接采样（8 秒超时），不会新建连接或询问凭据；没有连接时返回 `ssh.not_connected`，非 Linux 服务器返回 `monitor.unsupported`。
 - `authorize_command(public_key)` 生成把公钥追加到 `~/.ssh/authorized_keys` 的命令（已存在则不重复），只保留算法和密钥数据，注释不会进入 shell。
 
+## 进程与端口检查
+
+`sample_processes` 通过一次只读 exec 查询 GNU、BSD 或 BusyBox 的进程列表，套接字按 `ss`、`netstat`、`lsof` 顺序取样。`kill_process` 以 SSH 登录用户身份发送信号，拒绝 PID 0 和 1。应用的 `server_processes` 和 `server_kill_process` 使用已有连接，操作超时为 8 秒。
+
 <a id="sftp"></a>
 
 ## SFTP

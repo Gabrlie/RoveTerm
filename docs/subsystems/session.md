@@ -24,6 +24,10 @@ pub trait TerminalSession: Send + Sync {
 | `SessionInfo` | `SessionKind`（`Local { shell }` 或 `Ssh { host_id, address }`）加初始标题 |
 | `ExitStatus` | 可选的退出码和信号名 |
 
+## 进程与端口
+
+`ProcessSnapshot` 含采集时间、进程总数、最多 300 条进程记录和套接字列表。进程按 CPU、常驻内存降序，再按 PID 升序排列。套接字优先显示监听条目，再按本地端口、协议和地址排列。`ports_note` 表示工具不可用或当前权限只能看到部分所有者。进程内存以字节计。`KillSignal` 接受 `term` 和 `kill`。
+
 ## SessionManager
 
 | 方法 | 语义 |
