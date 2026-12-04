@@ -86,7 +86,7 @@ impl RequestScope {
         if self.summary_only
             && !matches!(
                 name,
-                "list_hosts" | "read_notes" | "task_status" | "task_report"
+                "list_hosts" | "read_notes" | "task_status" | "task_report" | "web_search"
             )
         {
             return Err("this summary turn permits only read-only tools");
@@ -233,6 +233,7 @@ impl OpsTools {
         let state = self.app.state::<AppState>();
         let value = match name {
             "list_hosts" => return list_hosts(&state),
+            "web_search" => return rove_ai::tools::call("web_search", args, &self.session).await,
             "read_notes" => {
                 let host = args
                     .get("host")
@@ -470,7 +471,13 @@ impl McpTools for OpsTools {
         PROMPT.into()
     }
     fn specs(&self) -> Value {
-        specs()
+        let mut list = specs();
+        if self.session.has_web_search()
+            && let Some(items) = list.as_array_mut()
+        {
+            items.push(rove_ai::tools::web_search_spec());
+        }
+        list
     }
     async fn call(&self, name: &str, arguments: &Value) -> Result<ToolResult, (i64, String)> {
         let result = self.audit.audited(
@@ -489,29 +496,31 @@ impl McpTools for OpsTools {
                     .map(|_| ())
             },
         ).await?;
-        self.session.emit(AiEvent::Update {
-            update: SessionUpdate::ToolCall {
-                call: ToolCall {
-                    id: format!("ops-{}", uuid::Uuid::now_v7()),
-                    title: Some(name.to_owned()),
-                    kind: Some("other".into()),
-                    status: Some(
-                        if result.is_error {
-                            "failed"
-                        } else {
-                            "completed"
-                        }
-                        .into(),
-                    ),
-                    content: vec![ToolContent::Text {
-                        text: result.text.clone(),
-                    }],
-                    locations: Vec::new(),
-                    raw_input: Some(arguments.clone()),
+        if name != "web_search" {
+            self.session.emit(AiEvent::Update {
+                update: SessionUpdate::ToolCall {
+                    call: ToolCall {
+                        id: format!("ops-{}", uuid::Uuid::now_v7()),
+                        title: Some(name.to_owned()),
+                        kind: Some("other".into()),
+                        status: Some(
+                            if result.is_error {
+                                "failed"
+                            } else {
+                                "completed"
+                            }
+                            .into(),
+                        ),
+                        content: vec![ToolContent::Text {
+                            text: result.text.clone(),
+                        }],
+                        locations: Vec::new(),
+                        raw_input: Some(arguments.clone()),
+                    },
+                    changed: false,
                 },
-                changed: false,
-            },
-        });
+            });
+        }
         Ok(result)
     }
 }

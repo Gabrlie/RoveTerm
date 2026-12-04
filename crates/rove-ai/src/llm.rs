@@ -125,12 +125,23 @@ pub enum Delta {
     Thought(String),
 }
 
+/// A provider-executed (server-side) web search observed in a streamed completion, recorded in
+/// the audit trail so everything the assistant saw from the web is accounted for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativeWebSearch {
+    pub provider: String,
+    pub query: String,
+    pub results: Vec<crate::search::SearchResult>,
+}
+
 /// The whole reply.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Reply {
     pub text: String,
     pub tool_calls: Vec<ToolCall>,
     pub opaque: Option<Value>,
+    /// Server-side web searches executed by the model provider during this completion.
+    pub native_searches: Vec<NativeWebSearch>,
     /// Why the model stopped, in the provider's words (`stop`, `end_turn`, `tool_use`, …).
     pub stop: String,
     pub stats: Stats,
@@ -223,6 +234,10 @@ pub struct Client {
     /// The model turned down the reasoning effort; later requests leave it out. Shared by the
     /// clones of one client, reset when the model or effort changes.
     effort_refused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Whether to advertise the provider's built-in server-side web search tool.
+    native_web_search: bool,
+    /// The provider/model rejected native web search; later requests leave it out.
+    web_search_refused: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Groups requests that share a prefix for the provider's prompt cache (Responses).
     cache_key: Option<String>,
 }
@@ -234,6 +249,22 @@ fn refuses_effort(status: u16, message: &str) -> bool {
         && ["reasoning", "effort", "thinking"]
             .iter()
             .any(|word| message.contains(word))
+}
+
+/// Whether a 400 reply turns down provider-native web search settings/tools.
+fn refuses_web_search(status: u16, message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    status == 400
+        && [
+            "web_search",
+            "web search",
+            "search_options",
+            "unsupported tool",
+            "tool type",
+            "tools[",
+        ]
+        .iter()
+        .any(|word| message.contains(word))
 }
 
 fn same_origin(a: &Url, b: &Url) -> bool {
@@ -276,6 +307,8 @@ impl Client {
             key: Zeroizing::new(key.to_owned()),
             idle,
             effort_refused: Default::default(),
+            native_web_search: false,
+            web_search_refused: Default::default(),
             cache_key: None,
         })
     }
@@ -297,7 +330,23 @@ impl Client {
         let mut client = self.clone();
         model.clone_into(&mut client.endpoint.model);
         client.effort_refused = Default::default();
+        client.web_search_refused = Default::default();
         client
+    }
+
+    /// Enables or disables the provider's server-side web search tool (OpenAI Responses
+    /// `web_search`, Anthropic `web_search_20250305`, or OpenAI Chat `web_search_options`).
+    pub fn with_native_web_search(&self, enabled: bool) -> Self {
+        let mut client = self.clone();
+        client.native_web_search = enabled;
+        client.web_search_refused = Default::default();
+        client
+    }
+
+    /// The provider turned down native web search, which is left out since.
+    pub fn web_search_refused(&self) -> bool {
+        self.web_search_refused
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The same client naming its requests' shared prefix `key` for the prompt cache (one
@@ -417,26 +466,35 @@ impl Client {
         if self.effort_refused() {
             endpoint.effort = None;
         }
-        match self
-            .complete_at(&endpoint, system, messages, tools, on_delta)
-            .await
-        {
-            Err(LlmError::Http { status, message })
-                if endpoint.effort.is_some() && refuses_effort(status, &message) =>
+        let mut native_search = self.native_web_search && !self.web_search_refused();
+        loop {
+            match self
+                .complete_at(&endpoint, native_search, system, messages, tools, on_delta)
+                .await
             {
-                self.effort_refused
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                endpoint.effort = None;
-                self.complete_at(&endpoint, system, messages, tools, on_delta)
-                    .await
+                Err(LlmError::Http { status, message })
+                    if native_search && refuses_web_search(status, &message) =>
+                {
+                    self.web_search_refused
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    native_search = false;
+                }
+                Err(LlmError::Http { status, message })
+                    if endpoint.effort.is_some() && refuses_effort(status, &message) =>
+                {
+                    self.effort_refused
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    endpoint.effort = None;
+                }
+                other => return other,
             }
-            other => other,
         }
     }
 
     async fn complete_at(
         &self,
         endpoint: &Endpoint,
+        native_web_search: bool,
         system: &str,
         messages: &[Message],
         tools: &[ToolSpec],
@@ -445,15 +503,15 @@ impl Client {
         let (path, mut body) = match endpoint.format {
             Format::Chat => (
                 "/chat/completions",
-                chat_body(endpoint, system, messages, tools),
+                chat_body(endpoint, system, messages, tools, native_web_search),
             ),
             Format::Responses => (
                 "/responses",
-                responses_body(endpoint, system, messages, tools),
+                responses_body(endpoint, system, messages, tools, native_web_search),
             ),
             Format::Anthropic => (
                 "/messages",
-                anthropic_body(endpoint, system, messages, tools),
+                anthropic_body(endpoint, system, messages, tools, native_web_search),
             ),
         };
         if endpoint.format == Format::Responses
@@ -554,7 +612,13 @@ fn error_message(body: &str) -> String {
 
 // ---- request bodies ------------------------------------------------------------------------
 
-fn chat_body(endpoint: &Endpoint, system: &str, messages: &[Message], tools: &[ToolSpec]) -> Value {
+fn chat_body(
+    endpoint: &Endpoint,
+    system: &str,
+    messages: &[Message],
+    tools: &[ToolSpec],
+    native_web_search: bool,
+) -> Value {
     let mut list = vec![json!({ "role": "system", "content": system })];
     for message in messages {
         list.push(match message {
@@ -585,6 +649,9 @@ fn chat_body(endpoint: &Endpoint, system: &str, messages: &[Message], tools: &[T
             .map(|tool| json!({ "type": "function", "function": { "name": tool.name, "description": tool.description, "parameters": tool.parameters } }))
             .collect();
     }
+    if native_web_search {
+        body["web_search_options"] = json!({});
+    }
     if let Some(max) = endpoint.max_tokens {
         body["max_completion_tokens"] = json!(max);
     }
@@ -599,6 +666,7 @@ fn responses_body(
     system: &str,
     messages: &[Message],
     tools: &[ToolSpec],
+    native_web_search: bool,
 ) -> Value {
     let mut input = Vec::new();
     for message in messages {
@@ -622,11 +690,15 @@ fn responses_body(
         }
     }
     let mut body = json!({ "model": endpoint.model, "instructions": system, "input": input, "stream": true, "store": false });
-    if !tools.is_empty() {
-        body["tools"] = tools
-            .iter()
-            .map(|tool| json!({ "type": "function", "name": tool.name, "description": tool.description, "parameters": tool.parameters }))
-            .collect();
+    let mut encoded_tools: Vec<Value> = tools
+        .iter()
+        .map(|tool| json!({ "type": "function", "name": tool.name, "description": tool.description, "parameters": tool.parameters }))
+        .collect();
+    if native_web_search {
+        encoded_tools.push(json!({ "type": "web_search" }));
+    }
+    if !encoded_tools.is_empty() {
+        body["tools"] = Value::Array(encoded_tools);
     }
     if let Some(max) = endpoint.max_tokens {
         body["max_output_tokens"] = json!(max);
@@ -642,6 +714,7 @@ fn anthropic_body(
     system: &str,
     messages: &[Message],
     tools: &[ToolSpec],
+    native_web_search: bool,
 ) -> Value {
     let mut list: Vec<Value> = Vec::new();
     for message in messages {
@@ -716,11 +789,15 @@ fn anthropic_body(
     let system =
         json!([{ "type": "text", "text": system, "cache_control": { "type": "ephemeral" } }]);
     let mut body = json!({ "model": endpoint.model, "system": system, "messages": list, "max_tokens": max_tokens, "stream": true });
-    if !tools.is_empty() {
-        body["tools"] = tools
-            .iter()
-            .map(|tool| json!({ "name": tool.name, "description": tool.description, "input_schema": tool.parameters }))
-            .collect();
+    let mut encoded_tools: Vec<Value> = tools
+        .iter()
+        .map(|tool| json!({ "name": tool.name, "description": tool.description, "input_schema": tool.parameters }))
+        .collect();
+    if native_web_search {
+        encoded_tools.push(json!({ "type": "web_search_20250305", "name": "web_search", "max_uses": 5 }));
+    }
+    if !encoded_tools.is_empty() {
+        body["tools"] = Value::Array(encoded_tools);
     }
     // Current models take adaptive thinking with an effort level; fixed thinking budgets are
     // refused by them. A summary of the reasoning is asked for, to show it while it streams.
@@ -799,6 +876,12 @@ struct Partial {
     arguments: String,
 }
 
+struct AnthropicServerSearch {
+    id: String,
+    input_json: String,
+    results: Vec<crate::search::SearchResult>,
+}
+
 struct StreamState {
     format: Format,
     text: String,
@@ -807,6 +890,10 @@ struct StreamState {
     thinking: Vec<(usize, String, String)>,
     /// Anthropic block kinds by index.
     blocks: Vec<(usize, String)>,
+    /// Provider-executed web searches observed during streaming.
+    native_searches: Vec<NativeWebSearch>,
+    /// Anthropic `server_tool_use` web searches being assembled until completion.
+    anthropic_searches: Vec<AnthropicServerSearch>,
     stop: String,
     finished: bool,
     input_tokens: Option<u64>,
@@ -833,6 +920,8 @@ impl StreamState {
             calls: Vec::new(),
             thinking: Vec::new(),
             blocks: Vec::new(),
+            native_searches: Vec::new(),
+            anthropic_searches: Vec::new(),
             stop: String::new(),
             finished: false,
             input_tokens: None,
@@ -988,6 +1077,47 @@ impl StreamState {
                     arguments: text_at(&value, "/item/arguments").to_owned(),
                 });
             }
+            "response.output_item.done" if text_at(&value, "/item/type") == "web_search_call" => {
+                let query = value
+                    .pointer("/item/action/query")
+                    .or_else(|| value.pointer("/item/action/queries/0"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_owned();
+                let results = value
+                    .pointer("/item/action/sources")
+                    .and_then(Value::as_array)
+                    .map(|sources| {
+                        sources
+                            .iter()
+                            .filter_map(|source| {
+                                let url = source.get("url").and_then(Value::as_str)?.trim();
+                                if url.is_empty() {
+                                    return None;
+                                }
+                                let title = source
+                                    .get("title")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|t| !t.is_empty())
+                                    .unwrap_or(url);
+                                Some(crate::search::SearchResult {
+                                    title: title.to_owned(),
+                                    url: url.to_owned(),
+                                    snippet: String::new(),
+                                    published: None,
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.native_searches.push(NativeWebSearch {
+                    provider: "openai".into(),
+                    query,
+                    results,
+                });
+            }
             "response.completed" | "response.incomplete" => {
                 self.usage(
                     value.pointer("/response/usage"),
@@ -1048,6 +1178,71 @@ impl StreamState {
                         self.thinking.push((index, String::new(), String::new()));
                         self.blocks.push((index, block_type));
                     }
+                    "server_tool_use" if text_at(block, "/name") == "web_search" => {
+                        let at = self.anthropic_searches.len();
+                        let initial = block
+                            .get("input")
+                            .filter(|v| v.is_object() && !v.as_object().is_some_and(|m| m.is_empty()))
+                            .map(|v| v.to_string())
+                            .unwrap_or_default();
+                        self.anthropic_searches.push(AnthropicServerSearch {
+                            id: text_at(block, "/id").to_owned(),
+                            input_json: initial,
+                            results: Vec::new(),
+                        });
+                        self.blocks.push((index, format!("server_web_search:{at}")));
+                    }
+                    "web_search_tool_result" => {
+                        let tool_use_id = text_at(block, "/tool_use_id");
+                        let results: Vec<crate::search::SearchResult> = block
+                            .get("content")
+                            .and_then(Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(|item| {
+                                        let url = item.get("url").and_then(Value::as_str)?.trim();
+                                        if url.is_empty() {
+                                            return None;
+                                        }
+                                        let title = item
+                                            .get("title")
+                                            .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|t| !t.is_empty())
+                                            .unwrap_or(url);
+                                        let published = item
+                                            .get("page_age")
+                                            .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_owned);
+                                        Some(crate::search::SearchResult {
+                                            title: title.to_owned(),
+                                            url: url.to_owned(),
+                                            snippet: String::new(),
+                                            published,
+                                        })
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if let Some(existing) = self
+                            .anthropic_searches
+                            .iter_mut()
+                            .rev()
+                            .find(|entry| !tool_use_id.is_empty() && entry.id == tool_use_id)
+                        {
+                            existing.results = results;
+                        } else if !results.is_empty() {
+                            self.anthropic_searches.push(AnthropicServerSearch {
+                                id: tool_use_id.to_owned(),
+                                input_json: String::new(),
+                                results,
+                            });
+                        }
+                        self.blocks.push((index, block_type));
+                    }
                     _ => self.blocks.push((index, block_type)),
                 }
             }
@@ -1096,6 +1291,12 @@ impl StreamState {
                             self.call_at(at)
                                 .arguments
                                 .push_str(text_at(delta, "/partial_json"));
+                        } else if let Some(at) = kind_of
+                            .strip_prefix("server_web_search:")
+                            .and_then(|at| at.parse::<usize>().ok())
+                            && let Some(entry) = self.anthropic_searches.get_mut(at)
+                        {
+                            entry.input_json.push_str(text_at(delta, "/partial_json"));
                         }
                     }
                     _ => {}
@@ -1164,10 +1365,23 @@ impl StreamState {
         let opaque = (!self.thinking.is_empty()).then(|| {
             Value::Array(self.thinking.into_iter().map(|(_, thinking, signature)| json!({ "type": "thinking", "thinking": thinking, "signature": signature })).collect())
         });
+        let mut native_searches = self.native_searches;
+        for search in self.anthropic_searches {
+            let query = serde_json::from_str::<Value>(&search.input_json)
+                .ok()
+                .and_then(|v| v.get("query").and_then(Value::as_str).map(str::to_owned))
+                .unwrap_or_default();
+            native_searches.push(NativeWebSearch {
+                provider: "anthropic".into(),
+                query,
+                results: search.results,
+            });
+        }
         Reply {
             text: self.text,
             tool_calls,
             opaque,
+            native_searches,
             stop: self.stop,
             stats: Stats {
                 input_tokens: self.input_tokens,
@@ -1276,7 +1490,7 @@ mod tests {
                 is_error: true,
             },
         ];
-        let body = anthropic_body(&endpoint, "sys", &messages, &[]);
+        let body = anthropic_body(&endpoint, "sys", &messages, &[], false);
         assert_eq!(body["messages"].as_array().unwrap().len(), 3);
         assert_eq!(body["messages"][1]["content"][0]["type"], "thinking");
         assert_eq!(body["messages"][1]["content"][1]["input"]["command"], "ls");
@@ -1308,11 +1522,11 @@ mod tests {
             ..endpoint.clone()
         };
         assert_eq!(
-            anthropic_body(&max, "s", &messages, &[])["output_config"]["effort"],
+            anthropic_body(&max, "s", &messages, &[], false)["output_config"]["effort"],
             "max"
         );
         assert_eq!(
-            chat_body(&max, "s", &messages, &[])["reasoning_effort"],
+            chat_body(&max, "s", &messages, &[], false)["reasoning_effort"],
             "xhigh"
         );
         let minimal = Endpoint {
@@ -1320,12 +1534,94 @@ mod tests {
             ..endpoint
         };
         assert_eq!(
-            anthropic_body(&minimal, "s", &messages, &[])["output_config"]["effort"],
+            anthropic_body(&minimal, "s", &messages, &[], false)["output_config"]["effort"],
             "low"
         );
         assert_eq!(
-            responses_body(&minimal, "s", &messages, &[])["reasoning"]["effort"],
+            responses_body(&minimal, "s", &messages, &[], false)["reasoning"]["effort"],
             "minimal"
         );
+    }
+
+    #[test]
+    fn native_web_search_bodies_and_stream_events() {
+        let ep = |format: Format| Endpoint {
+            format,
+            base_url: String::new(),
+            model: "m".into(),
+            max_tokens: None,
+            effort: None,
+        };
+        let msgs = [Message::User { text: "hi".into() }];
+        assert_eq!(
+            chat_body(&ep(Format::Chat), "s", &msgs, &[], true)["web_search_options"],
+            json!({})
+        );
+        assert_eq!(
+            responses_body(&ep(Format::Responses), "s", &msgs, &[], true)["tools"],
+            json!([{ "type": "web_search" }])
+        );
+        assert_eq!(
+            anthropic_body(&ep(Format::Anthropic), "s", &msgs, &[], true)["tools"],
+            json!([{ "type": "web_search_20250305", "name": "web_search", "max_uses": 5 }])
+        );
+
+        let mut resp_state = StreamState::new(Format::Responses);
+        let done = resp_state
+            .event(
+                &SseEvent {
+                    event: "response.output_item.done".into(),
+                    data: json!({
+                        "type": "response.output_item.done",
+                        "item": {
+                            "type": "web_search_call",
+                            "action": {
+                                "query": "rustls 0.23",
+                                "sources": [{ "title": "rustls", "url": "https://docs.rs/rustls" }]
+                            }
+                        }
+                    })
+                    .to_string(),
+                },
+                &mut |_| {},
+            )
+            .unwrap();
+        assert!(!done);
+        let reply = resp_state.finish();
+        assert_eq!(reply.native_searches.len(), 1);
+        assert_eq!(reply.native_searches[0].provider, "openai");
+        assert_eq!(reply.native_searches[0].query, "rustls 0.23");
+        assert_eq!(reply.native_searches[0].results.len(), 1);
+
+        let mut anth_state = StreamState::new(Format::Anthropic);
+        for (ev, data) in [
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srv_1","name":"web_search","input":{}}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"aria2 rpc\"}"}}),
+            ),
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","tool_use_id":"srv_1","content":[{"type":"web_search_result","title":"aria2 docs","url":"https://aria2.github.io","page_age":"1d"}]}}),
+            ),
+        ] {
+            anth_state
+                .event(
+                    &SseEvent {
+                        event: ev.into(),
+                        data: data.to_string(),
+                    },
+                    &mut |_| {},
+                )
+                .unwrap();
+        }
+        let reply = anth_state.finish();
+        assert_eq!(reply.native_searches.len(), 1);
+        assert_eq!(reply.native_searches[0].provider, "anthropic");
+        assert_eq!(reply.native_searches[0].query, "aria2 rpc");
+        assert_eq!(reply.native_searches[0].results[0].title, "aria2 docs");
     }
 }

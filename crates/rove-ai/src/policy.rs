@@ -74,6 +74,10 @@ pub enum Operation {
     UpdateNotes {
         diff: String,
     },
+    /// Search the web (either via an external search API or a provider-native search tool).
+    WebSearch {
+        query: String,
+    },
     /// One of the agent's own tools; `command` is set when it runs a shell command.
     AgentTool {
         kind: ToolKind,
@@ -94,7 +98,7 @@ impl Operation {
         match self {
             Self::Command { command } => risk::assess_command(command, rules),
             Self::ReadFile { path } | Self::ListDir { path } => risk::assess_read(path),
-            Self::ReadTerminal | Self::ReadNotes => Assessment::new(),
+            Self::ReadTerminal | Self::ReadNotes | Self::WebSearch { .. } => Assessment::new(),
             Self::UpdateNotes { .. } => {
                 let mut assessment = Assessment::new();
                 assessment.risk = Risk::Modify;
@@ -170,6 +174,7 @@ impl Operation {
             Self::ReadTerminal => Some(vec!["terminal".to_owned()]),
             Self::ReadNotes => Some(vec!["notes:read".to_owned()]),
             Self::UpdateNotes { .. } => Some(vec!["notes:write".to_owned()]),
+            Self::WebSearch { .. } => Some(vec!["web_search".to_owned()]),
             Self::AgentTool { kind, .. } => Some(vec![format!("tool:{kind:?}")]),
         }
     }

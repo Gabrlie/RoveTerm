@@ -190,6 +190,7 @@ pub(crate) fn describe_operation(operation: &Operation) -> String {
         Operation::UpdateNotes { diff } => {
             format!("change RoveTerm's notes about the host:\n{diff}")
         }
+        Operation::WebSearch { query } => format!("search the web: {query}"),
         Operation::AgentTool {
             title,
             command,

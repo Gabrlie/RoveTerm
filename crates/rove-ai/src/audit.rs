@@ -36,6 +36,8 @@ pub const KIND_COMPACTED: &str = "ai/compacted";
 pub const KIND_NOTES_READ: &str = "ai/notes_read";
 /// The agent replaced the host's notes (`operation.diff`).
 pub const KIND_NOTES_WRITE: &str = "ai/notes_write";
+/// The agent ran a web search (`operation.query`, `outcome.provider`, `outcome.results`).
+pub const KIND_WEB_SEARCH: &str = "ai/web_search";
 /// A reviewer looked at an operation before the user would have been asked (`payload.reviewer`,
 /// `allowed`, `confidence`, `operation`).
 pub const KIND_REVIEWED: &str = "ai/reviewed";
@@ -132,7 +134,7 @@ pub fn tool_summary(payload: &mut Value) -> bool {
     }
     for field in ["outcome", "asked", "operation"] {
         if let Some(data) = fields.get_mut(field).and_then(Value::as_object_mut) {
-            for key in ["stdout", "stderr", "content", "diff", "command", "detail"] {
+            for key in ["stdout", "stderr", "content", "diff", "command", "detail", "query"] {
                 private |= data.remove(key).is_some();
             }
         }
@@ -246,7 +248,7 @@ pub fn transcript(records: &[(String, Value)]) -> Vec<Message> {
         let text = |key: &str| payload.get(key).and_then(Value::as_str).unwrap_or("");
         let subject = || {
             let operation = &payload["operation"];
-            ["command", "path", "title"]
+            ["command", "path", "query", "title"]
                 .iter()
                 .find_map(|key| operation.get(*key).and_then(Value::as_str))
                 .unwrap_or("")
@@ -257,7 +259,7 @@ pub fn transcript(records: &[(String, Value)]) -> Vec<Message> {
                 text: text("text").to_owned(),
             }),
             KIND_MESSAGE if !text("text").is_empty() => reply(&mut messages, text("text")),
-            KIND_COMMAND | KIND_FILE_READ | KIND_FILE_WRITE | KIND_LIST_DIR => {
+            KIND_COMMAND | KIND_FILE_READ | KIND_FILE_WRITE | KIND_LIST_DIR | KIND_WEB_SEARCH => {
                 let result = payload["outcome"]["result"].as_str().unwrap_or("");
                 let note = match (kind.as_str(), result) {
                     (_, "denied") => "refused by the user".to_owned(),
@@ -559,6 +561,7 @@ impl Auditor {
                     Operation::ReadTerminal => KIND_TERMINAL_READ,
                     Operation::ReadNotes => KIND_NOTES_READ,
                     Operation::UpdateNotes { .. } => KIND_NOTES_WRITE,
+                    Operation::WebSearch { .. } => KIND_WEB_SEARCH,
                     Operation::AgentTool { .. } => KIND_TOOL_CALL,
                 };
                 let outcome = match outcome {
@@ -569,7 +572,9 @@ impl Auditor {
                             "stdout_sha256": sha256(&output.stdout), "stderr_sha256": sha256(&output.stderr),
                         })
                     }
-                    Outcome::Read { content, .. } | Outcome::Written { content, .. } => {
+                    Outcome::Read { content, .. }
+                    | Outcome::Written { content, .. }
+                    | Outcome::WebSearch { content, .. } => {
                         let mut data = serde_json::to_value(outcome).unwrap_or(Value::Null);
                         data["content"] = json!(content);
                         data

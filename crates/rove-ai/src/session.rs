@@ -125,6 +125,12 @@ pub enum Outcome {
     Listed {
         entries: usize,
     },
+    WebSearch {
+        provider: String,
+        results: usize,
+        #[serde(skip)]
+        content: String,
+    },
     Denied,
     Failed {
         error: String,
@@ -187,6 +193,8 @@ pub struct AiSession {
     terminal: OnceLock<Arc<dyn TerminalSource>>,
     /// The host's notes, for a saved host.
     notes: OnceLock<Arc<dyn NotesSource>>,
+    /// External web search provider and default result count, when configured.
+    web_search: std::sync::RwLock<Option<(Arc<dyn crate::search::WebSearchProvider>, usize)>>,
     /// The agent's tool calls by id, with every field reported so far: a permission request may
     /// name a call reported earlier and leave out what it does.
     calls: Mutex<HashMap<String, ToolCall>>,
@@ -361,6 +369,7 @@ impl AiSession {
             commands: Default::default(),
             terminal: OnceLock::new(),
             notes: OnceLock::new(),
+            web_search: std::sync::RwLock::new(None),
             calls: Mutex::new(HashMap::new()),
             replaying: std::sync::atomic::AtomicBool::new(false),
             reviewer: std::sync::RwLock::new(None),
@@ -609,6 +618,116 @@ impl AiSession {
     /// The host has notes the agent may use (it is a saved host).
     pub fn has_notes(&self) -> bool {
         self.notes.get().is_some()
+    }
+
+    /// Configures or removes the session's external web search provider and default max results.
+    pub fn set_web_search(
+        &self,
+        provider: Option<(Arc<dyn crate::search::WebSearchProvider>, usize)>,
+    ) {
+        if let Ok(mut slot) = self.web_search.write() {
+            *slot = provider;
+        }
+    }
+
+    /// Whether an external web search backend is attached to this session.
+    pub fn has_web_search(&self) -> bool {
+        self.web_search
+            .read()
+            .ok()
+            .is_some_and(|slot| slot.is_some())
+    }
+
+    /// Runs an external web search through the session policy and records both query and results
+    /// in the audit trail.
+    pub async fn web_search(
+        &self,
+        query: &str,
+        max_results: Option<usize>,
+    ) -> Result<String, ClientError> {
+        let Some((provider, default_max)) = self
+            .web_search
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone())
+        else {
+            return Err(ClientError::invalid("web search is not configured"));
+        };
+        let query = query.trim();
+        if query.is_empty() || query.len() > 500 {
+            return Err(ClientError::invalid(
+                "search query must be 1–500 bytes",
+            ));
+        }
+        let operation = Operation::WebSearch {
+            query: query.to_owned(),
+        };
+        let assessment = self.assess(&operation).await;
+        let (allowed, approved) = self.authorize(&operation, &assessment, false).await;
+        if !allowed {
+            self.report(operation, assessment, approved, Outcome::Denied);
+            return Err(ClientError::denied("the user did not allow web search"));
+        }
+        let count = max_results.unwrap_or(default_max).clamp(1, 20);
+        let request = crate::search::SearchQuery {
+            query: query.to_owned(),
+            max_results: count,
+            original_question: self.latest_user_instruction(),
+        };
+        match provider.search(&request).await {
+            Ok(results) => {
+                let formatted = crate::search::format_results(provider.name(), query, &results);
+                self.report(
+                    operation,
+                    assessment,
+                    approved,
+                    Outcome::WebSearch {
+                        provider: provider.name().to_owned(),
+                        results: results.len(),
+                        content: formatted.clone(),
+                    },
+                );
+                Ok(formatted)
+            }
+            Err(error) => {
+                let message = error.to_string();
+                self.report(
+                    operation,
+                    assessment,
+                    approved,
+                    Outcome::Failed {
+                        error: message.clone(),
+                    },
+                );
+                Err(ClientError::new(acp::code::INTERNAL, message))
+            }
+        }
+    }
+
+    /// Records a server-side web search executed by the model provider so everything the assistant
+    /// saw from the web appears in the live timeline and audit journal.
+    pub fn record_native_web_search(&self, search: &crate::llm::NativeWebSearch) {
+        let query = if search.query.trim().is_empty() {
+            format!("({})", search.provider)
+        } else {
+            search.query.trim().to_owned()
+        };
+        let operation = Operation::WebSearch {
+            query: query.clone(),
+        };
+        let assessment = Assessment::new();
+        let formatted = crate::search::format_results(&search.provider, &query, &search.results);
+        self.record_operation_fact(&operation);
+        self.report(
+            operation,
+            assessment,
+            false,
+            Outcome::WebSearch {
+                provider: search.provider.clone(),
+                results: search.results.len(),
+                content: formatted,
+            },
+        );
     }
 
     /// The host's notes, recorded like any other read.

@@ -42,7 +42,7 @@ pub use prefs::{
     ExternalEditorPrefs, FilePrefs, Language, MemoryDisplay, NetworkDisplay, NetworkUnit,
     Preferences, ProviderFormat, ProviderPrefs, ReasoningEffort, Repeat, ReviewModel, ReviewerKind,
     RightClick, Schedule, StatusPrefs, TailscalePrefs, TerminalPrefs, Theme, UpdateChannel,
-    UpdatePrefs,
+    UpdatePrefs, WebSearchApiKind, WebSearchMode, WebSearchPrefs,
 };
 pub use snippets::{Snippet, SnippetDraft, SnippetId};
 pub use store::{LockReason, LockState, MAX_JUMP_DEPTH, SCHEMA_VERSION, Vault};

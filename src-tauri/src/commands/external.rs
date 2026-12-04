@@ -325,7 +325,7 @@ fn host_specs() -> Value {
         "description": "List the servers saved in RoveTerm: id, name, group, tags, address and system.",
         "inputSchema": { "type": "object", "properties": {} }
     })];
-    if let Some(specs) = rove_ai::tools::specs("the host named in `host`", true).as_array() {
+    if let Some(specs) = rove_ai::tools::specs("the host named in `host`", true, false).as_array() {
         for spec in specs {
             let Some(name) = spec["name"].as_str() else {
                 continue;

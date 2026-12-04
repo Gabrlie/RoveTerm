@@ -10,8 +10,8 @@
   import { notify } from '../../ui/toast.svelte';
   import { errorText, t } from '../../i18n';
   import {
-    aiRevealKey, aiRevealReviewKey, aiSetKey, aiSetReviewKey, externalInstall, externalSet, externalStatus,
-    type AgentAuth, type AgentChoice, type AiMode, type CustomAgent, type ExternalStatus, type Preferences, type ProviderPrefs,
+    aiRevealKey, aiRevealReviewKey, aiRevealSearchKey, aiSetKey, aiSetReviewKey, aiSetSearchKey, externalInstall, externalSet, externalStatus,
+    type AgentAuth, type AgentChoice, type AiMode, type CustomAgent, type ExternalStatus, type Preferences, type ProviderPrefs, type WebSearchApiKind, type WebSearchMode,
   } from '../../ipc';
   import { ai } from '../../ai/ai.svelte';
   import AgentLoginDialog from '../../ai/AgentLoginDialog.svelte';
@@ -35,8 +35,16 @@
   let jevKey = $state('');
   let jevField: AiKeyField | undefined = $state();
   let jevSaving = $state(false);
+  let searchKey = $state('');
+  let searchField: AiKeyField | undefined = $state();
+  let searchSaving = $state(false);
+  let searchUrlDraft = $state('');
 
   const rules = $derived(prefs.value.ai);
+  const webSearch = $derived(rules.web_search);
+  $effect(() => {
+    searchUrlDraft = webSearch.base_url ?? '';
+  });
   const providers = $derived(rules.providers);
   const list = $derived(ai.agents?.agents ?? []);
   const localAgents = $derived(list.filter((entry) => entry.kind === 'acp'));
@@ -77,6 +85,21 @@
   const CONFIDENCES = [60, 70, 80, 90, 95];
   const STEPS = [10, 20, 40, 80, 120, 200];
   const TIMEOUTS = [60, 120, 180, 300, 600, 1200, 1800];
+  const SEARCH_COUNTS = [3, 5, 8, 10, 15];
+  const SEARCH_MODES: { value: WebSearchMode; label: string }[] = [
+    { value: 'auto', label: t('ai.search.mode.auto') },
+    { value: 'native', label: t('ai.search.mode.native') },
+    { value: 'external', label: t('ai.search.mode.external') },
+    { value: 'off', label: t('ai.search.mode.off') },
+  ];
+  const SEARCH_PROVIDERS: { value: WebSearchApiKind; label: string }[] = [
+    { value: 'deepseek', label: t('ai.search.provider.deepseek') },
+    { value: 'tavily', label: t('ai.search.provider.tavily') },
+    { value: 'brave', label: t('ai.search.provider.brave') },
+    { value: 'exa', label: t('ai.search.provider.exa') },
+    { value: 'bocha', label: t('ai.search.provider.bocha') },
+    { value: 'searxng', label: t('ai.search.provider.searxng') },
+  ];
   const MODES: { value: AiMode; label: string }[] = [
     { value: 'ask_all', label: t('ai.mode.ask_all') },
     { value: 'ask_by_risk', label: t('ai.mode.ask_by_risk') },
@@ -145,6 +168,26 @@
     } finally {
       jevSaving = false;
     }
+  }
+
+  async function saveSearchKey(value: string | null): Promise<void> {
+    searchSaving = true;
+    try {
+      await aiSetSearchKey(value);
+      searchField?.clear();
+      await refresh();
+      notify(t(value ? 'ai.keySaved' : 'ai.keyRemoved'), 'success');
+    } catch (error) {
+      notify(errorText(error), 'error');
+    } finally {
+      searchSaving = false;
+    }
+  }
+
+  function commitSearchUrl(): void {
+    const next = searchUrlDraft.trim() || null;
+    if (next === (webSearch.base_url ?? null)) return;
+    void updatePrefs((draft) => { draft.ai.web_search.base_url = next; });
   }
 
   async function removeProvider(provider: ProviderPrefs): Promise<void> {
@@ -342,6 +385,39 @@
         <div class="row-actions">
           <button type="button" class="secondary" disabled={jevSaving || !jevKey.trim()} onclick={() => void saveJevKey(jevKey.trim())}>{t('ai.keySave')}</button>
           {#if ai.agents?.jev_key}<button type="button" class="plain danger-text" disabled={jevSaving} onclick={() => void saveJevKey(null)}>{t('ai.keyRemove')}</button>{/if}
+        </div>
+      </div>
+    {/if}
+  </div>
+
+  <p class="section-label">{t('ai.search.title')}</p>
+  <div class="form-group">
+    <div class="form-row">
+      <span class="form-label">{t('ai.search.modeLabel')}<small>{t('ai.search.modeHint')}</small></span>
+      <div class="control"><Select label={t('ai.search.modeLabel')} value={webSearch.mode} options={SEARCH_MODES} onchange={(value) => void updatePrefs((draft) => (draft.ai.web_search.mode = value))} /></div>
+    </div>
+    {#if webSearch.mode === 'auto' || webSearch.mode === 'external'}
+      <div class="form-row">
+        <span class="form-label">{t('ai.search.providerLabel')}<small>{t('ai.search.providerHint')}</small></span>
+        <div class="control"><Select label={t('ai.search.providerLabel')} value={webSearch.provider} options={SEARCH_PROVIDERS} onchange={(value) => void updatePrefs((draft) => (draft.ai.web_search.provider = value))} /></div>
+      </div>
+      <div class="form-row">
+        <span class="form-label">{t('ai.search.maxResults')}<small>{t('ai.search.maxResultsHint')}</small></span>
+        <div class="control"><Select label={t('ai.search.maxResults')} value={String(webSearch.max_results)} options={[...new Set([...SEARCH_COUNTS, webSearch.max_results])].sort((a, b) => a - b).map((n) => ({ value: String(n), label: String(n) }))} onchange={(value) => void updatePrefs((draft) => (draft.ai.web_search.max_results = Number(value)))} /></div>
+      </div>
+      <div class="form-row stacked">
+        <label class="form-label" for="ai-search-url">{t('ai.search.baseUrl')}<small>{t(webSearch.provider === 'searxng' ? 'ai.search.baseUrlRequiredHint' : 'ai.search.baseUrlOptionalHint')}</small></label>
+        <input id="ai-search-url" type="url" bind:value={searchUrlDraft} onblur={commitSearchUrl}
+          onkeydown={(event) => { if (event.key === 'Enter') { event.preventDefault(); commitSearchUrl(); } }}
+          placeholder={webSearch.provider === 'searxng' ? 'http://127.0.0.1:8080' : webSearch.provider === 'deepseek' ? 'https://api.deepseek.com/v1/tools' : ''} />
+      </div>
+      <div class="form-row stacked">
+        <AiKeyField bind:this={searchField} bind:value={searchKey} label={t('ai.search.apiKey')}
+          hint={t(ai.agents?.search_key ? 'ai.keyStored' : webSearch.provider === 'deepseek' ? 'ai.search.deepseekKeyHint' : webSearch.provider === 'searxng' ? 'ai.search.searxngKeyHint' : 'ai.search.apiKeyHint')}
+          stored={ai.agents?.search_key ?? false} reveal={aiRevealSearchKey} disabled={searchSaving} />
+        <div class="row-actions">
+          <button type="button" class="secondary" disabled={searchSaving || !searchKey.trim()} onclick={() => void saveSearchKey(searchKey.trim())}>{t('ai.keySave')}</button>
+          {#if ai.agents?.search_key}<button type="button" class="plain danger-text" disabled={searchSaving} onclick={() => void saveSearchKey(null)}>{t('ai.keyRemove')}</button>{/if}
         </div>
       </div>
     {/if}

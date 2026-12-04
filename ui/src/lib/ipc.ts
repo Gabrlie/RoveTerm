@@ -437,6 +437,18 @@ export interface AiPrefs {
   review_confidence: number;
   /** Tasks the fleet lead runs on a schedule while the app is open. */
   schedules: Schedule[];
+  /** Web search settings for the built-in assistant and fleet lead. */
+  web_search: WebSearchPrefs;
+}
+
+export type WebSearchMode = 'off' | 'auto' | 'native' | 'external';
+export type WebSearchApiKind = 'deepseek' | 'tavily' | 'brave' | 'exa' | 'bocha' | 'searxng';
+
+export interface WebSearchPrefs {
+  mode: WebSearchMode;
+  provider: WebSearchApiKind;
+  base_url: string | null;
+  max_results: number;
 }
 
 /** When a scheduled task runs, in local time (weekday 0 is Monday). */
@@ -1240,6 +1252,8 @@ export interface AgentList {
   default: string | null;
   /** The Jev reviewer's key is stored. */
   jev_key: boolean;
+  /** An external web search API key is stored. */
+  search_key: boolean;
 }
 
 /** Stores the Jev reviewer's API key sealed on this device; `null` removes it. */
@@ -1249,6 +1263,15 @@ export function aiSetReviewKey(key: string | null): Promise<void> {
 
 export function aiRevealReviewKey(): Promise<string | null> {
   return invoke('ai_reveal_review_key');
+}
+
+/** Stores the external web search API key sealed on this device; `null` removes it. */
+export function aiSetSearchKey(key: string | null): Promise<void> {
+  return invoke('ai_set_search_key', { key });
+}
+
+export function aiRevealSearchKey(): Promise<string | null> {
+  return invoke('ai_reveal_search_key');
 }
 
 /** A mode the agent itself offers (such as read-only). */
@@ -1309,6 +1332,7 @@ export type AiOperation =
   | { op: 'read_notes' }
   /** `diff`: removed lines after `- `, added after `+ `. */
   | { op: 'update_notes'; diff: string }
+  | { op: 'web_search'; query: string }
   | {
       op: 'agent_tool';
       kind: string;
@@ -1378,6 +1402,7 @@ export type AiOutcome =
   | { result: 'read'; bytes: number; sha256: string; truncated: boolean }
   | { result: 'written'; bytes: number; sha256: string; previous_sha256: string | null; lines_before: number; lines_after: number }
   | { result: 'listed'; entries: number }
+  | { result: 'web_search'; provider: string; results: number }
   | { result: 'denied' }
   | { result: 'failed'; error: string };
 

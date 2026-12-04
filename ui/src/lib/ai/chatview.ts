@@ -57,6 +57,7 @@ export const OPERATION_ICONS: Record<AiOperation['op'], IconName> = {
   list_dir: 'folder',
   read_notes: 'snippets',
   update_notes: 'snippets',
+  web_search: 'search',
   agent_tool: 'command',
 };
 
@@ -232,6 +233,8 @@ export function subject(operation: AiOperation): string {
     case 'read_notes':
     case 'update_notes':
       return '';
+    case 'web_search':
+      return operation.query;
     case 'agent_tool':
       return operation.command ?? operation.path ?? '';
   }
@@ -314,6 +317,7 @@ export function itemsFromRecords(records: AiRecord[], { asSubagent = false } = {
       case 'ai/terminal_read':
       case 'ai/notes_read':
       case 'ai/notes_write':
+      case 'ai/web_search':
       case 'ai/tool_call': {
         const ref = bodyRef(payload);
         if (!('operation' in payload)) {

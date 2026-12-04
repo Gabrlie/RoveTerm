@@ -121,6 +121,102 @@ pub struct AiPrefs {
     pub review_confidence: u8,
     /// Tasks the fleet lead runs on a schedule while the app is open.
     pub schedules: Vec<Schedule>,
+    /// Web search settings for the built-in assistant and fleet lead.
+    #[serde(default)]
+    pub web_search: WebSearchPrefs,
+}
+
+/// How the built-in assistant performs web searches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebSearchMode {
+    /// Disabled.
+    Off,
+    /// Use the configured external search API when ready; otherwise enable provider-native web
+    /// search on formats that support it (OpenAI Responses, Anthropic Messages).
+    #[default]
+    Auto,
+    /// Prefer the model provider's built-in server-side web search tool (with automatic fallback
+    /// when a model/endpoint declines it).
+    Native,
+    /// Use only the configured external search API tool.
+    External,
+}
+
+/// External search API backend used by the built-in `web_search` tool.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebSearchApiKind {
+    /// DeepSeek official Search API (`https://api.deepseek.com/v1/tools/search`).
+    #[default]
+    Deepseek,
+    Tavily,
+    Brave,
+    Exa,
+    Bocha,
+    /// Self-hosted SearXNG JSON endpoint (`base_url` required).
+    Searxng,
+}
+
+/// Web search preferences synced across devices (API keys stay encrypted in the vault).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebSearchPrefs {
+    pub mode: WebSearchMode,
+    pub provider: WebSearchApiKind,
+    /// Custom endpoint URL (required for SearXNG; optional override for other engines).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Maximum results requested per external search query (1–20).
+    pub max_results: u8,
+}
+
+impl Default for WebSearchPrefs {
+    fn default() -> Self {
+        Self {
+            mode: WebSearchMode::Auto,
+            provider: WebSearchApiKind::Deepseek,
+            base_url: None,
+            max_results: 5,
+        }
+    }
+}
+
+impl WebSearchPrefs {
+    fn validate(&mut self) -> Result<(), VaultError> {
+        check_range("web search max_results", self.max_results, 1..=20)?;
+        self.base_url = self
+            .base_url
+            .take()
+            .map(|url| url.trim().trim_end_matches('/').to_owned())
+            .filter(|url| !url.is_empty());
+        if let Some(url) = &self.base_url {
+            if url.len() > 512 || url.chars().any(char::is_control) {
+                return Err(VaultError::Invalid(
+                    "web search endpoint URL is not valid".into(),
+                ));
+            }
+            let after_scheme = url
+                .strip_prefix("https://")
+                .or_else(|| url.strip_prefix("http://"))
+                .ok_or_else(|| {
+                    VaultError::Invalid(
+                        "web search endpoint URL must start with http:// or https://".into(),
+                    )
+                })?;
+            let authority = after_scheme.split('/').next().unwrap_or_default();
+            if authority.is_empty()
+                || authority.contains('@')
+                || url.contains('?')
+                || url.contains('#')
+            {
+                return Err(VaultError::Invalid(
+                    "web search endpoint URL must be a plain http(s) address without credentials or query".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A task the fleet lead runs on its own at set times.
@@ -240,6 +336,7 @@ impl Default for AiPrefs {
             review_model: None,
             schedules: Vec::new(),
             review_confidence: 80,
+            web_search: WebSearchPrefs::default(),
         }
     }
 }
@@ -990,6 +1087,7 @@ impl AiPrefs {
         if let Some(agent) = &self.default_agent {
             check_agent_ref(agent)?;
         }
+        self.web_search.validate()?;
         Ok(())
     }
 }
@@ -1656,5 +1754,35 @@ mod tests {
             channel: Some(UpdateChannel::Stable),
         };
         assert!(too_long.validate().is_err());
+    }
+
+    #[test]
+    fn web_search_prefs_defaults_and_validation() {
+        let prefs: Preferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(prefs.ai.web_search.mode, WebSearchMode::Auto);
+        assert_eq!(prefs.ai.web_search.provider, WebSearchApiKind::Deepseek);
+        assert_eq!(prefs.ai.web_search.max_results, 5);
+        assert_eq!(prefs.ai.web_search.base_url, None);
+
+        let mut custom = Preferences::default();
+        custom.ai.web_search.base_url = Some("  http://100.64.0.1:8080/  ".into());
+        custom.ai.web_search.max_results = 10;
+        let validated = custom.validate().unwrap();
+        assert_eq!(
+            validated.ai.web_search.base_url.as_deref(),
+            Some("http://100.64.0.1:8080")
+        );
+
+        let mut bad_url = Preferences::default();
+        bad_url.ai.web_search.base_url = Some("https://user:pass@example.com".into());
+        assert!(bad_url.validate().is_err());
+
+        let mut bad_scheme = Preferences::default();
+        bad_scheme.ai.web_search.base_url = Some("ftp://example.com".into());
+        assert!(bad_scheme.validate().is_err());
+
+        let mut bad_count = Preferences::default();
+        bad_count.ai.web_search.max_results = 0;
+        assert!(bad_count.validate().is_err());
     }
 }

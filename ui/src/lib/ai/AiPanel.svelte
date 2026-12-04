@@ -498,6 +498,8 @@
         return t('ai.readBytes', { bytes: outcome.bytes });
       case 'listed':
         return t('ai.listed', { n: outcome.entries });
+      case 'web_search':
+        return t('ai.webSearchSummary', { n: outcome.results, provider: outcome.provider });
       default:
         return '';
     }

@@ -36,6 +36,7 @@
     read_terminal: 'terminal_read',
     read_notes: 'notes_read',
     update_notes: 'notes_write',
+    web_search: 'web_search',
     agent_tool: 'tool_call',
   };
   const operationKinds = new Set([...Object.values(recordKinds), 'approval_asked']);

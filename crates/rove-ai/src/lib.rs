@@ -17,6 +17,7 @@ pub mod review;
 pub mod risk;
 pub mod runner;
 pub mod screen;
+pub mod search;
 pub mod session;
 pub mod shell;
 pub mod tools;

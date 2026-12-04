@@ -41,7 +41,7 @@ const DEFAULTS: Preferences = {
     terminal_bar_latency: false,
     terminal_bar_tailscale_path: true,
   },
-  ai: { mode: 'ask_by_risk', providers: [], default_agent: null, read_only: [], dangerous: [], max_steps: 40, request_timeout_secs: 180, reviewer: 'model', review_model: null, review_confidence: 80, schedules: [] },
+  ai: { mode: 'ask_by_risk', providers: [], default_agent: null, read_only: [], dangerous: [], max_steps: 40, request_timeout_secs: 180, reviewer: 'model', review_model: null, review_confidence: 80, schedules: [], web_search: { mode: 'auto', provider: 'deepseek', base_url: null, max_results: 5 } },
 };
 
 const DEVICE_DEFAULTS: DevicePrefs = {

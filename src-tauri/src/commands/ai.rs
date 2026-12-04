@@ -35,7 +35,9 @@ use rove_session::{SessionId, SessionManager};
 use rove_ssh::{SshConnection, SshConnector, SshTarget};
 #[cfg(desktop)]
 use rove_vault::AgentAuth;
-use rove_vault::{AiMode, ProviderFormat, ProviderPrefs, ReasoningEffort};
+use rove_vault::{
+    AiMode, ProviderFormat, ProviderPrefs, ReasoningEffort, WebSearchApiKind, WebSearchMode,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -609,6 +611,8 @@ pub struct AgentList {
     pub default: Option<String>,
     /// The Jev reviewer's key is stored.
     pub jev_key: bool,
+    /// An external web search API key is stored.
+    pub search_key: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1137,6 +1141,8 @@ pub async fn ai_acp_login_terminal(
 
 /// Vault key of the Jev reviewer.
 const JEV_KEY: &str = "review:jev";
+/// Vault key of the external web search API.
+const SEARCH_KEY: &str = "search:api";
 
 fn reveal_saved_key(vault: &rove_vault::Vault, id: &str) -> Result<Option<String>, CommandError> {
     Ok(vault.ai_key(id)?.map(|secret| secret.to_string()))
@@ -1160,6 +1166,132 @@ pub async fn ai_reveal_review_key(
 ) -> Result<Option<String>, CommandError> {
     state.ensure_unlocked().await?;
     reveal_saved_key(&state.vault, JEV_KEY)
+}
+
+/// Returns the saved external web search API key after unlocking the vault.
+#[tauri::command]
+pub async fn ai_reveal_search_key(
+    state: State<'_, AppState>,
+) -> Result<Option<String>, CommandError> {
+    state.ensure_unlocked().await?;
+    reveal_saved_key(&state.vault, SEARCH_KEY)
+}
+
+/// Stores the external web search API key sealed on this device (synced like the agents' keys),
+/// or removes it with `None`.
+#[tauri::command]
+pub async fn ai_set_search_key(
+    state: State<'_, AppState>,
+    key: Option<String>,
+) -> Result<(), CommandError> {
+    state.ensure_unlocked().await?;
+    if key.is_none() {
+        tracing::info!(agent = SEARCH_KEY, "AI search key removed by the user");
+    }
+    let key = key.map(Zeroizing::new);
+    Ok(state
+        .vault
+        .set_ai_key(SEARCH_KEY, key.as_deref().map(String::as_str))?)
+}
+
+fn search_api_kind(kind: WebSearchApiKind) -> rove_ai::search::SearchApiKind {
+    match kind {
+        WebSearchApiKind::Deepseek => rove_ai::search::SearchApiKind::Deepseek,
+        WebSearchApiKind::Tavily => rove_ai::search::SearchApiKind::Tavily,
+        WebSearchApiKind::Brave => rove_ai::search::SearchApiKind::Brave,
+        WebSearchApiKind::Exa => rove_ai::search::SearchApiKind::Exa,
+        WebSearchApiKind::Bocha => rove_ai::search::SearchApiKind::Bocha,
+        WebSearchApiKind::Searxng => rove_ai::search::SearchApiKind::Searxng,
+    }
+}
+
+fn is_official_deepseek_url(url: &str) -> bool {
+    rove_http::reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(|h| h.eq_ignore_ascii_case("api.deepseek.com")))
+        .unwrap_or(false)
+}
+
+/// Builds the external web search provider when its required key/URL is present.
+/// For DeepSeek official Search API, reuses a saved `api.deepseek.com` LLM provider key when no
+/// dedicated `search:api` key is stored.
+fn external_web_search(
+    state: &AppState,
+    prefs: &rove_vault::Preferences,
+) -> Option<(Arc<dyn rove_ai::search::WebSearchProvider>, usize)> {
+    let ws = &prefs.ai.web_search;
+    let dedicated = state
+        .vault
+        .ai_key(SEARCH_KEY)
+        .ok()
+        .flatten()
+        .filter(|key| !key.trim().is_empty());
+    let key = match dedicated {
+        Some(key) => key,
+        None if ws.provider == WebSearchApiKind::Deepseek => prefs
+            .ai
+            .providers
+            .iter()
+            .filter(|provider| is_official_deepseek_url(&provider.base_url))
+            .find_map(|provider| {
+                state
+                    .vault
+                    .ai_key(&format!("builtin:{}", provider.id))
+                    .ok()
+                    .flatten()
+                    .filter(|key| !key.trim().is_empty())
+            })
+            .unwrap_or_default(),
+        None => Zeroizing::new(String::new()),
+    };
+    let provider = rove_ai::search::HttpWebSearch::new(
+        search_api_kind(ws.provider),
+        key.as_str(),
+        ws.base_url.as_deref(),
+    )
+    .ok()?;
+    Some((
+        Arc::new(provider) as Arc<dyn rove_ai::search::WebSearchProvider>,
+        usize::from(ws.max_results),
+    ))
+}
+
+/// Applies the user's web search mode to `session` (external `web_search` tool) and `client`
+/// (provider-native server-side web search), never enabling both simultaneously.
+fn configure_web_search(
+    state: &AppState,
+    prefs: &rove_vault::Preferences,
+    provider: &ProviderPrefs,
+    session: &AiSession,
+    client: Client,
+) -> Client {
+    match prefs.ai.web_search.mode {
+        WebSearchMode::Off => {
+            session.set_web_search(None);
+            client.with_native_web_search(false)
+        }
+        WebSearchMode::Native => {
+            session.set_web_search(None);
+            client.with_native_web_search(true)
+        }
+        WebSearchMode::External => {
+            session.set_web_search(external_web_search(state, prefs));
+            client.with_native_web_search(false)
+        }
+        WebSearchMode::Auto => {
+            if let Some(external) = external_web_search(state, prefs) {
+                session.set_web_search(Some(external));
+                client.with_native_web_search(false)
+            } else {
+                session.set_web_search(None);
+                let supports_native = matches!(
+                    provider.format,
+                    ProviderFormat::Responses | ProviderFormat::Anthropic
+                );
+                client.with_native_web_search(supports_native)
+            }
+        }
+    }
 }
 
 /// The judge of the auto mode as the preferences choose it, with its confidence threshold: the
@@ -1316,6 +1448,7 @@ pub async fn ai_agents(state: State<'_, AppState>) -> Result<AgentList, CommandE
         agents,
         default: prefs.ai.default_agent,
         jev_key: keys.iter().any(|key| key == JEV_KEY),
+        search_key: keys.iter().any(|key| key == SEARCH_KEY),
     })
 }
 
@@ -1768,6 +1901,8 @@ pub async fn ai_start(
             let client = Client::new(endpoint(&provider), &key, idle)
                 .map_err(|error| CommandError::new("ai.model", error.to_string()))?
                 .with_cache_key(&id);
+            let client =
+                configure_web_search(state.inner(), &current_prefs, &provider, &session, client);
             let mut operations = None;
             let assistant = if matches!(context, AiContext::Fleet) {
                 let tools = Arc::new(crate::ops_tools::OpsTools::new(
@@ -2175,6 +2310,7 @@ pub(crate) async fn start_ops_worker(
     let client = Client::new(endpoint(&provider), &key, idle)
         .map_err(|error| CommandError::new("ai.model", error.to_string()))?
         .with_cache_key(&id);
+    let client = configure_web_search(state, &prefs, &provider, &session, client);
     let assistant = Assistant::new(client, session, &meta)
         .with_models(&provider.models)
         .with_max_steps(prefs.ai.max_steps as usize)
@@ -2421,7 +2557,7 @@ pub(crate) async fn run_scheduled(
         .unwrap_or_default();
     let idle = Duration::from_secs(u64::from(prefs.ai.request_timeout_secs));
     let client = match Client::new(endpoint(&provider), &key, idle) {
-        Ok(client) => client.with_cache_key(&id),
+        Ok(client) => configure_web_search(state.inner(), &prefs, &provider, &session, client.with_cache_key(&id)),
         Err(error) => return (None, Err(error.to_string())),
     };
     let tools = Arc::new(crate::ops_tools::OpsTools::new(
@@ -3354,6 +3490,7 @@ pub async fn ai_select_model(
     )
     .map_err(|e| CommandError::new("ai.model", e.to_string()))?
     .with_cache_key(&id);
+    let client = configure_web_search(state.inner(), &prefs, &target, &active.session, client);
     let reviewer = reviewer_for(&state, &prefs, &AgentRef::Builtin(provider.clone()));
     let mut assistant = active
         .assistant

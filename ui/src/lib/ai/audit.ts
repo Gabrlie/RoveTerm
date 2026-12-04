@@ -65,6 +65,7 @@ export function formatAuditDetail(kind: string, payload: unknown): FormattedAudi
     case 'terminal_read':
     case 'notes_read':
     case 'list_dir':
+    case 'web_search':
       text = str(outcome.content) || error;
       break;
     case 'approval':
@@ -127,7 +128,7 @@ export function formatSessionTime(ts: number, now = Date.now()): string {
 /** The command, path or title an operation is about. */
 export function subject(operation: unknown): string {
   const op = record(operation);
-  return str(op.command) || str(op.path) || str(op.title) || '';
+  return str(op.command) || str(op.path) || str(op.query) || str(op.title) || '';
 }
 
 /** Describes a record; `null` for records not shown. */
@@ -166,6 +167,7 @@ export function auditLine(entry: AiRecord): AuditLine | null {
     case 'terminal_read':
     case 'notes_read':
     case 'notes_write':
+    case 'web_search':
     case 'tool_call': {
       const outcome = record(payload.outcome);
       const result = str(outcome.result);

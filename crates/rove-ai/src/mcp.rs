@@ -68,7 +68,11 @@ impl McpTools for SessionTools {
     }
 
     fn specs(&self) -> Value {
-        crate::tools::specs(&self.0.host().label(), self.0.has_notes())
+        crate::tools::specs(
+            &self.0.host().label(),
+            self.0.has_notes(),
+            self.0.has_web_search(),
+        )
     }
 
     async fn call(

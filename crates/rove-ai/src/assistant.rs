@@ -430,6 +430,20 @@ impl Assistant {
         self.models = models;
         self.contexts = contexts;
         self.context_window = context_window;
+        self.tools = self
+            .toolbox
+            .specs()
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .map(|tool| ToolSpec {
+                        name: tool["name"].as_str().unwrap_or_default().to_owned(),
+                        description: tool["description"].as_str().unwrap_or_default().to_owned(),
+                        parameters: tool["inputSchema"].clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
     }
 
     fn model(&self) -> String {
@@ -631,6 +645,9 @@ impl Assistant {
             let reply = client
                 .complete(&self.system, &history, &self.tools, &mut on_delta)
                 .await?;
+            for search in &reply.native_searches {
+                self.session.record_native_web_search(search);
+            }
             // The next request takes in this one's input and its reply.
             if let Some(input) = reply.stats.input_tokens {
                 let used = input + reply.stats.output_tokens.unwrap_or(0);

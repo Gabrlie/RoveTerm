@@ -44,12 +44,12 @@ async fn notes_are_read_freely_and_changed_with_approval() {
             .collect()
     };
     assert!(
-        !names(rove_ai::tools::specs("h", session.has_notes())).contains(&"read_notes".to_owned())
+        !names(rove_ai::tools::specs("h", session.has_notes(), false)).contains(&"read_notes".to_owned())
     );
     let memory = Arc::new(Memory::default());
     session.set_notes_source(memory.clone());
     assert!(
-        names(rove_ai::tools::specs("h", session.has_notes())).contains(&"update_notes".to_owned())
+        names(rove_ai::tools::specs("h", session.has_notes(), false)).contains(&"update_notes".to_owned())
     );
 
     let asked = Arc::new(Mutex::new(Vec::new()));

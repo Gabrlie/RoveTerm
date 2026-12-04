@@ -513,6 +513,8 @@ pub fn run() {
             commands::ai::ai_delete,
             commands::ai::ai_set_review_key,
             commands::ai::ai_reveal_review_key,
+            commands::ai::ai_set_search_key,
+            commands::ai::ai_reveal_search_key,
             commands::sync::sync_status,
             commands::sync::sync_connect,
             commands::sync::sync_probe,
