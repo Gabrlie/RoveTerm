@@ -5,6 +5,22 @@ This file documents notable changes to RoveTerm in both Simplified Chinese and E
 
 ## [Unreleased]
 
+## [0.3.1-beta.1] - 2026-12-04
+
+### 中文更新日志
+
+- **实时进程与端口监控面板**：右侧状态面板新增「概览 / 进程 / 端口」分段视图，覆盖远端 SSH 与桌面本机终端，并按可见标签页按需轮询；支持实时进程排行、按名称/命令行/PID/占用端口搜索、排序、暂停与刷新、展开查看完整命令行/元信息/关联套接字，以及受确认弹窗保护的 `SIGTERM` / `SIGKILL` 进程终止；端口视图支持按监听/已建立筛选、权限与工具提示以及一键定位至对应进程。
+- **主机连接级 Shell 启动、编码与 `tmux` 选项**：在主机编辑器中新增「终端与 Shell」设置（随凭据库持久化并支持多设备同步），可按主机配置登录后自动执行的启动命令、自定义环境变量、多字符编码流式双向转码（UTF-8 / GB18030 / GBK / Big5 / Shift_JIS / EUC-KR / ISO-8859-1 / Windows-1252）以及连接后自动附加或创建指定 `tmux` 会话/窗口。
+- **首页与移动端主机分组显示修复及快捷选组**：修复已设置分组的主机在桌面主页与移动端主机页未按分组归类展示的问题，保持未分组区域与自定义分组折叠/排序一致，并在主机编辑器提供既有分组快捷下拉选择。
+- **GitHub Actions 云端自动构建与草稿发布**：新增轻量级静态检查工作流与覆盖 macOS（Universal / ARM64 / x64）、Windows（x64 / ARM64）、Linux（x64 / ARM64）及 Android（ARM64）的 6 平台自动化签名打包与草稿发布流水线。
+
+### English Changelog
+
+- **Live Process & Port Inspector in Status Panel**: Added **Overview / Processes / Ports** segmented views to `StatusPanel` with lazy visible-tab polling across both remote SSH hosts and local desktop terminals. Includes live process ranking, search (including bound ports), sorting, pause/refresh controls, expandable command/metadata/socket details, confirmation-guarded `SIGTERM`/`SIGKILL` signals, and a socket/port inspector with state filtering, permission/tool notices, and jump-to-process navigation.
+- **Per-Host Shell Startup, Encoding & `tmux` Options**: Added per-host **Terminal & Shell** settings in the host editor (persisted in the encrypted vault and synced across devices), supporting custom startup commands, custom environment variables, streaming legacy character encoding transcoding (UTF-8 / GB18030 / GBK / Big5 / Shift_JIS / EUC-KR / ISO-8859-1 / Windows-1252), and automatic `tmux` session/window attach or creation on connect.
+- **Host Grouping Fix on Home & Mobile Pages + Group Quick-Select**: Fixed grouped hosts not rendering under their respective group sections on Desktop Home and Mobile Hosts pages, and added a quick-select combobox for existing groups in the host editor.
+- **GitHub Actions Automated Cloud Build & Draft Release Pipeline**: Added a fast static-check CI workflow and a 6-platform signed release workflow covering macOS (Universal / ARM64 / x64), Windows (x64 / ARM64), Linux (x64 / ARM64), and Android (ARM64) with automatic Draft Release assembly.
+
 ## [0.3.0] - 2026-11-30
 
 ### 中文更新日志
