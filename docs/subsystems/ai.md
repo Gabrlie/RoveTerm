@@ -21,7 +21,7 @@
 - `sudo`、`env`、`nohup`、`timeout`、`xargs` 等包装器会被跳过，评估真正运行的程序；`sudo` 和 `doas` 至少为 `Modify`。
 - 展开决定程序名或整段脚本内容、执行外部脚本、从非内联标准输入执行代码或嵌套超过检查深度时，标为 `opaque`，至少为 `Modify`。命令行内联代码（如 `python3 -c`、here-doc `python3 - <<'PY'`、here-string `<<<`）和普通参数/输入路径的展开不标为 `opaque`。
 - 静态规则仅用于直接放行明确只读的命令、标注风险原因并约束“本次对话允许”；自动与无人值守模式下，凡静态规则未直接放行的操作均交由 AI 审阅器判断，静态规则不抢先拦截。
-- 写普通文件为 `Modify`，写系统路径或磁盘设备为 `Dangerous`，`/dev/null` 等不计。动态输出路径为 `Modify`（`dynamic_target`），可交给审阅者逐次判断。here-document 的正文按数据处理。
+- 写普通文件为 `Modify`，写系统路径或磁盘设备为 `Dangerous`，`/dev/null` 等不计；Bash 虚拟网络套接字 `/dev/tcp/*` 与 `/dev/udp/*` 按 `Modify`（`network_write`）分级，不误报为系统设备写入。动态输出路径为 `Modify`（`dynamic_target`），可交给审阅者逐次判断。`for`/`while`/`until`/`{}` 等控制结构按语法解析并保留循环项中的秘密路径传播；here-document 的正文按数据处理。
 - `sed` 解析脚本（`-e`、`--expression` 或第一个操作数）：`w`/`W`/`e` 命令与 `s` 的 `w`/`e` 标志、无法识别的命令为 `Modify`；`awk` 去掉字符串字面量后检查 `system(…)`（允许空格）、`print`/`printf` 重定向到文件或命令（写标准输出、标准错误、`/dev/null` 不计）、`cmd | getline` 与 `|&`。两者的脚本来自文件（`-f`）或展开时为 opaque。
 
 文件读取通常为 `ReadOnly`。SSH 私钥、`.ssh` 目录及其中的通配路径、`/etc/shadow`、云凭据、`.env`、`*.pem` 和 `*.key` 等秘密文件的读取为 `Modify`（`read_secret`）。规则检查文件工具、所有输入重定向及可能读取内容的命令参数。命令行内给变量赋值为秘密路径且有动态文件参数或输入重定向时，同样标记 `read_secret`。`ls`、`printf`、`ssh -i` 等命令的参数可包含秘密路径。文件写入为 `Modify`，写系统路径为 `Dangerous`。
@@ -106,6 +106,7 @@ Agent 自带的 shell 在本机运行，到不了远程主机，因此 RoveTerm 
 | `edit_file` | 把文件中的一段文字（`old`，须原样且只出现一次，`replace_all` 时可多处）替换为 `new`（`edit.rs`）；替换不成立时不发起审批直接报错；批准后重新读取文件，期间被改动时在最新内容上重做同一替换（处数须与审批时相同），不成立则不写并返回原因，审批卡片显示删除与新增的行（`Operation::EditFile`，按写入评估风险、按目录记住授权），结果记为 `ai/file_write`，审计中可看到差异；系统提示词引导改已有文件时优先用它 |
 | `list_dir` | 列目录 |
 | `terminal_snapshot` | 读取用户在该主机上的终端最近显示的内容 |
+| `web_search` | 在配置外部搜索接口时联网检索公开资料（只读操作，结果记入 `ai/web_search` 并以 `<untrusted-data>` 返回）；内置助手与运维总管共用 |
 
 Agent 以子进程方式启动 MCP server，所以应用二进制带一个桥接模式：`roveterm --mcp-bridge` 从环境变量 `ROVETERM_MCP_ADDR`、`ROVETERM_MCP_TOKEN` 得知运行中应用的回环端口和 token，连上后先发送 token，再把 stdin / stdout 原样转发。应用为每个 AI 会话监听一个随机回环端口，token 随机生成、只在内存中，经环境变量（而非命令行参数）交给桥接进程；token 不对的连接直接关闭。另有 `--mcp-bridge --mcp-config <文件>`：从文件读取地址与 token，供用户自己运行的 Agent 使用（见"开放给本机智能体"）。每个连接的工具由 `McpTools` 提供，连接结束时得到通知；停止监听（`serve_with` 返回的任务被中止）会同时断开所有已建立的连接，被中止的连接同样通知。
 
@@ -121,7 +122,7 @@ Agent 以子进程方式启动 MCP server，所以应用二进制带一个桥接
 |---|---|
 | `ai_agents()` | 本机可用的 Agent 与默认项：每个服务商对应一个内置助手（`builtin:<id>`，附模型），然后是检测到的 ACP 智能体与按命令添加的智能体（`acp:<id>`，附运行的程序、是否经 npx）；各项是否已存 key、是否启用（`enabled`，用户关闭的检测项仍列出，供设置页重新打开，`ai_start` 只启动启用的）、是否按命令添加（`custom`） |
 | `ai_set_key(agent, key)` | 密封保存或删除某个 Agent 的 API key |
-| `ai_reveal_key(agent)` / `ai_reveal_review_key()` | 解锁 vault 后按需读取 Agent 或 Jev 的 API key，缺省时返回空值 |
+| `ai_reveal_key(agent)` / `ai_reveal_review_key()` / `ai_reveal_search_key()` | 解锁 vault 后按需读取 Agent、Jev 或外部搜索 API 的密钥，缺省时返回空值；`ai_set_search_key(key)` 密封保存或删除搜索密钥（`search:api`） |
 | `ai_acp_auth_methods(agent)` / `ai_acp_authenticate` / `ai_acp_cancel_auth` / `ai_acp_login_terminal` | 探测 ACP 智能体声明的登录方式（含 `_meta["terminal-auth"]`、`type: "terminal"`、协议 `authenticate` 与本机 CLI 兜底），在后端缓存校验后的登录方案，供界面发起协议认证或内嵌 PTY 终端交互登录 |
 | `ai_delete(id)` | 删除一段对话：运行中先停止，等 Journal 写完排队的记录后，一并移除该会话及其子代理的 `ai/*`、`ops/*` 和私有正文，并写删除标记供其他设备应用（见 [sync](sync.md#应用中的同步)） |
 | `ai_provider_models(provider, key)` | 列出服务商提供的模型及其上下文窗口（列表给出时：`context_length`、`context_window`、`max_model_len`、`max_input_tokens` 等，超过 1 亿的不采信；`GET /models`；OpenAI 兼容用 Bearer，Anthropic 用 x-api-key 并按 `after_id` 翻页，最多 20 页），排序去重后返回 id；key 未给出时用已保存的，vault 未解锁时不带 key |
@@ -155,7 +156,7 @@ ACP 的 `available_commands_update` 解析为 `SessionUpdate::Commands`（每次
 
 ## 运维总管
 
-总管是所有已保存主机上的内置助手（`AiContext::Fleet`），通过 `ops_tools::OpsTools` 创建和跟进[持久运维任务](ops.md)。它使用 `list_hosts`、`read_notes` 获取主机资料，以 `start_tasks` 派发主机任务，可提供易读的 `title` 和各主机的 `acceptance` 验收项。`task_status` 返回状态统计与主机名，`task_report` 按任务或主机读取解密报告。`task_input`、`cancel_task`、`retry_task` 用于追加输入、取消和重试。派发后总管告知排队情况并结束回合。主机执行结束后 Supervisor 启动汇总回合，汇总输入记为本机加密事件 `ai/ops_wakeup`。
+总管是所有已保存主机上的内置助手（`AiContext::Fleet`），通过 `ops_tools::OpsTools` 创建和跟进[持久运维任务](ops.md)。它使用 `list_hosts`、`read_notes` 获取主机资料，以 `start_tasks` 派发主机任务，可提供易读的 `title` 和各主机的 `acceptance` 验收项。`task_status` 返回状态统计与主机名，`task_report` 按任务或主机读取解密报告。`task_input`、`cancel_task`、`retry_task` 用于追加输入、取消和重试；对已完成主机发送 `task_input` 会由响应式路由器立即并发续跑，并在总管对话中追加可点击的补充卡片。派发后总管告知排队情况并结束回合。任一主机子任务进入终态时 Supervisor 立即唤醒总管（按子任务执行戳去重，忙时合并），总管可当即派发新任务/补充要求、调用 `wait_for_subtasks` 保持沉默等待其余运行中子任务，或在全部结束后汇总报告；唤醒输入记为本机加密事件 `ai/ops_wakeup`。
 
 主机子任务使用内置 `Assistant`，操作经过 `AiSession` 的 Policy、审阅者与审计。交互任务遵循总管会话的实时审批模式。定时任务以无人值守模式运行，由 `schedule.allow_changes` 控制是否允许修改。`ai-subtask` 开始事件关联总管会话、主机及子任务，结束事件携带已持久化的终态和摘要。取消对话、任务或子任务后，`ops-update` 立即通知界面。总管与定时任务共享 worker 调度预算。
 
@@ -194,7 +195,9 @@ worker 保存加密报告与版本化检查点。继续任务时从检查点恢�
 
 对话以统一的 `Message`（用户、助手含工具调用、工具结果）传给客户端，由它转换成各格式的请求；Anthropic 的同一轮工具结果合并进一条用户消息，签名的思考块在下一轮原样回传。
 
-自动模式的判断者（`review.rs`）：自动模式（`Auto`）与可修改的无人值守模式下，静态规则未直接放行的全部操作都先交给审阅者（附带主机名、完整命令/改动文本及静态风险标注，包括 `risk: dangerous`、`opaque`、`read_secret` 等，最多 8 KiB，不含文件全文与凭据），审阅者放行且置信度不低于 `ai.review_confidence` 时直接执行。审阅器拒绝、置信度不足、20 秒内无结论、出错或未配置时，自动模式转人工审批，无人值守模式拒绝并列入报告。判断者三选一（`ai.reviewer`）：`model` 用会话的服务商模型（本机智能体用默认服务商，没有时用第一个）；`chosen` 用指定的服务商与模型（`ai.review_model`，可选更便宜的）；`jev` 见下。`ModelReviewer` 发一次不带工具、不带推理的请求，只认 `allow` 一个词；`JevReviewer` 向 TypeSafe 的 `/v1/systemone` 发一个 Choice 问题（`allow` / `ask`），取其置信度，key 存为 `ai_key` 的 `review:jev`（`ai_set_review_key`，随同步）。结论发出 `AiEvent::Reviewed`，Journal 记 `ai/reviewed`（审阅者、是否放行、置信度、操作），放行的操作在对话中带"已审阅"标记，只读操作以外的行不再并入"已执行 N 个只读操作"。自动模式下询问用户时，`AiEvent::Approval.review`（`ReviewNote`，同记入 `ai/approval`）说明判断者为何没有放行：没把握或拒绝（附置信度）、没有判断者、判断者出错或超时；历史记录中的 `opaque` / `dangerous` 仍兼容展示。
+自动模式的判断者（`review.rs`）：自动模式（`Auto`）与可修改的无人值守模式下，静态规则未直接放行的全部操作都先交给审阅者（附带主机名、模式、完整命令/改动文本、静态风险标注以及仅含可信提示/约束/检查点/历史操作参数的会话历史，最多 8 KiB，绝不含不可信工具输出、文件全文与凭据）。判断者三选一（`ai.reviewer`）：`model` 用会话的服务商模型（本机智能体用默认服务商，没有时用第一个）；`chosen` 用指定的服务商与模型（`ai.review_model`，可选更便宜的）；`jev` 见下。`ModelReviewer` 适配自 DeepSeek Harness（`deepseek-ai/deepseek-harness`，MIT License）的 `auto-review` 方案，发送固定 `REVIEW_POLICY` 与角色标注历史，保留模型默认推理（高于 `low` 时降至 `low`），要求返回严格单一 JSON（`risk`: `low`/`medium`/`high`、`decision`: `allow`/`deny` 及拒绝时可选的 `reason`，拒绝重复键和额外文本），不伪造置信度；`JevReviewer` 向 TypeSafe 的 `/v1/systemone` 发一个 Choice 问题（`allow` / `ask`），按校准置信度与 `ai.review_confidence` 阈值判断，key 存为 `ai_key` 的 `review:jev`（`ai_set_review_key`，随同步）。审阅器拒绝、置信度不足、30 秒内无结论、输出不合协议、出错或未配置时，自动模式转人工审批并展示具体拒绝或失败原因，无人值守模式拒绝并列入报告。结论发出 `AiEvent::Reviewed`，Journal 记 `ai/reviewed`（审阅者、是否放行、可选置信度与拒绝原因、操作），放行的操作在对话中带"已审阅"标记，只读操作以外的行不再并入"已执行 N 个只读操作"。
+
+联网搜索（`search.rs`、`llm.rs`）：由 `ai.web_search`（默认 `mode = auto`、`provider = deepseek`、`max_results = 5`）控制。`auto` 模式下优先使用已配置的外部搜索接口（DeepSeek Search 在未单独保存 `search:api` 时自动复用已保存的 `api.deepseek.com` 服务商密钥），未配置时在 OpenAI Responses 与 Anthropic Messages 上自动开启服务商原生搜索（400 拒绝后静默回退并记住）；`native` 强制尝试服务商原生搜索（含 Chat 的 `web_search_options`）；`external` 仅使用外部 `web_search` 工具；`off` 关闭。所有外部与服务商原生搜索均以 `ai/web_search` 记入 Journal 并展示在对话和审计中。
 
 上下文压缩：知道模型的上下文窗口时，若上一次请求（输入加输出）已超过窗口的 80%，下一次请求前把当前回合之前的对话用同一模型总结（不带工具的一次请求，各消息截到 2000 字节，提示中说明对话是数据），摘要放在当前回合的用户消息开头（`<summary-of-earlier-conversation>`），不拆开工具调用与结果；只有当前一个回合时不压缩；总结失败时照常继续。压缩发出 `SessionUpdate::Compacted`，Journal 记 `ai/compacted`（摘要），对话中显示为可展开的"已压缩较早的对话"，继续历史对话时按记录还原该行。
 

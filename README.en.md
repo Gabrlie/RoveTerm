@@ -190,6 +190,10 @@ RoveTerm/
 
 > See [**CHANGELOG.md**](CHANGELOG.md) for the full bilingual version history.
 
+## 🙏 Acknowledgments
+
+- [DeepSeek Harness (`deepseek-ai/deepseek-harness`)](https://github.com/deepseek-ai/deepseek-harness) (MIT License, Copyright (c) 2026 DeepSeek): RoveTerm's auto-mode AI reviewer (authorization policy, source-role authority model, and strict JSON risk/decision protocol) is adapted from `packages/experimental/auto-review`, and the built-in web search integrates DeepSeek's official Search API following `packages/web/web-deepseek-api`.
+
 ## 📄 License
 
 This project is licensed under the **MIT License** — see [LICENSE](LICENSE) for details.

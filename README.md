@@ -190,6 +190,10 @@ RoveTerm/
 
 > 完整中英双语版本记录请查看 [**CHANGELOG.md**](CHANGELOG.md)。
 
+## 🙏 致谢
+
+- [DeepSeek Harness (`deepseek-ai/deepseek-harness`)](https://github.com/deepseek-ai/deepseek-harness)（MIT License，Copyright (c) 2026 DeepSeek）：RoveTerm 的自动模式 AI 审阅器（风险分级提示词、信源权限模型与严格 JSON 裁决协议）借鉴并适配自其 `packages/experimental/auto-review` 设计，内置联网搜索同步集成了其 `packages/web/web-deepseek-api` 对应的 DeepSeek 官方搜索接口规范。
+
 ## 📄 开源协议
 
 本项目基于 **MIT License** 开源，详见 [LICENSE](LICENSE)。
