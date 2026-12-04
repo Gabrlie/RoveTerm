@@ -21,8 +21,8 @@ export interface HostMenuHandlers {
 /** Saves a copy of `host` without its stored secret. */
 async function duplicate(host: HostEntry, onnotice: (message: string) => void): Promise<void> {
   try {
-    const { group, hostname, port, username, auth, route, tags } = host;
-    await hostCreate({ name: t('host.copyName', { name: host.name }), group, hostname, port, username, auth, route, tags }, null);
+    const { group, hostname, port, username, auth, route, tags, shell } = host;
+    await hostCreate({ name: t('host.copyName', { name: host.name }), group, hostname, port, username, auth, route, tags, ...(shell ? { shell } : {}) }, null);
     await hosts.refresh();
   } catch (error) {
     onnotice(errorText(error));

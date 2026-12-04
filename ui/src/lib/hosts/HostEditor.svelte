@@ -7,7 +7,9 @@
   import { hostCreate, hostNotesGet, hostNotesSet, hostUpdate, type AuthMethod, type HostDraft, type HostEntry, type HostRoute, type Secret } from '../ipc';
   import { errorText, t } from '../i18n';
   import GroupCombobox from './GroupCombobox.svelte';
+  import HostShellSection from './HostShellSection.svelte';
   import { existingHostGroups } from './grouping';
+  import { buildHostShellConfig, shellFormFromConfig, type ShellValidationError } from './shellConfig';
   import { hosts } from './hosts.svelte';
 
   import { keys } from '../keys/keys.svelte';
@@ -96,6 +98,22 @@
   /** Notes kept about the host, for the user and the AI agents; saved with the host. */
   let notes = $state('');
   let notesLoaded = '';
+  let shell = $state(shellFormFromConfig(initial?.shell));
+
+  function shellErrorText(err: ShellValidationError): string {
+    switch (err.kind) {
+      case 'env_name_empty':
+        return t('host.shell.errorEnvEmpty');
+      case 'env_name_invalid':
+        return t('host.shell.errorEnvInvalid', { name: err.name });
+      case 'env_name_duplicate':
+        return t('host.shell.errorEnvDuplicate', { name: err.name });
+      case 'env_limit':
+        return t('host.shell.errorEnvLimit');
+      case 'tmux_name_invalid':
+        return t('host.shell.errorTmuxInvalid', { value: err.value });
+    }
+  }
 
   function selectTailscaleOption(value: string): void {
     const option = tsPeerOptions.find((entry) => entry.value === value);
@@ -198,6 +216,11 @@
       error = t('tailscale.peerRequired');
       return;
     }
+    const builtShell = buildHostShellConfig(shell);
+    if (!builtShell.ok) {
+      error = shellErrorText(builtShell.error);
+      return;
+    }
     const draft: HostDraft = {
       name,
       group: group.trim() || null,
@@ -207,6 +230,7 @@
       auth: auth(),
       route: route(),
       tags: initial?.tags ?? [],
+      ...(builtShell.config ? { shell: builtShell.config } : {}),
     };
     saving = true;
     error = '';
@@ -326,6 +350,7 @@
         <label class="port">{t('host.port')}<input type="number" min="1" max="65535" bind:value={proxyPort} required /></label>
       </div>
     {/if}
+    <HostShellSection bind:shell />
     <label>{t('host.notes')}<textarea bind:value={notes} rows="4" spellcheck="false" placeholder={t('host.notesHint')}></textarea></label>
     {#if error}<p class="error">{error}</p>{/if}
     {#if duplicateMatch}<p class="hint" role="status">{t('tailscale.duplicate', { name: duplicateMatch.name })}</p>{/if}

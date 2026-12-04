@@ -302,9 +302,10 @@
       installed = true;
       clearInstallPassword();
       if (updateAuth) {
-        const { name, group, hostname, port, username, route, tags } = hosts.find(host.id) ?? host;
+        const { name, group, hostname, port, username, route, tags, shell } = hosts.find(host.id) ?? host;
         await hostUpdate(host.id, {
           name, group, hostname, port, username, route, tags,
+          ...(shell ? { shell } : {}),
           auth: { method: 'key', key: key.id },
         }, null, false);
         authUpdated = true;

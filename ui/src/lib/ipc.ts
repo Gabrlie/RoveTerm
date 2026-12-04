@@ -187,6 +187,28 @@ export type HostRoute =
   | { kind: 'proxy'; protocol: ProxyProtocol; host: string; port: number }
   | { kind: 'tailscale'; peer_id?: string | null };
 
+/** A non-secret environment variable for an interactive SSH shell. */
+export interface EnvVar {
+  name: string;
+  value: string;
+}
+
+/** Direct tmux session and optional window to enter after SSH login. */
+export interface TmuxConfig {
+  enabled: boolean;
+  session: string;
+  window: string | null;
+}
+
+/** Per-host settings for opening interactive SSH shells; see `HostShellConfig` in rove-vault. */
+export interface HostShellConfig {
+  startup_command: string | null;
+  env: EnvVar[];
+  env_shell_export: boolean;
+  encoding: string;
+  tmux: TmuxConfig;
+}
+
 export interface HostDraft {
   name: string;
   group: string | null;
@@ -196,6 +218,7 @@ export interface HostDraft {
   auth: AuthMethod;
   route: HostRoute;
   tags: string[];
+  shell?: HostShellConfig;
 }
 
 export interface Host extends HostDraft {

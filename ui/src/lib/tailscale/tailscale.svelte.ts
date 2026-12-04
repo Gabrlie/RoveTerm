@@ -237,7 +237,7 @@ class TailscaleStore {
 
   async convertHost(host: HostEntry, peer: TailscalePeer): Promise<void> {
     const address = preferredAddress(peer) || host.hostname;
-    await hostUpdate(host.id, { name: host.name, group: host.group, hostname: address, port: host.port, username: host.username, auth: host.auth, route: { kind: 'tailscale', peer_id: peer.id }, tags: host.tags }, null, false);
+    await hostUpdate(host.id, { name: host.name, group: host.group, hostname: address, port: host.port, username: host.username, auth: host.auth, route: { kind: 'tailscale', peer_id: peer.id }, tags: host.tags, ...(host.shell ? { shell: host.shell } : {}) }, null, false);
     await hosts.refresh();
   }
 
