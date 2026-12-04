@@ -29,11 +29,30 @@ pub struct WorkerSpec {
     pub task_id: OpsTaskId,
     pub subtask_id: OpsSubtaskId,
     pub display_task: String,
+    /// True when resuming an existing worker session with follow-up input (`task_input`).
+    pub followup: bool,
     pub session: String,
     pub checkpoint: Option<AssistantCheckpoint>,
     pub persist: CheckpointSink,
     pub can_modify: bool,
     pub on_event: Arc<dyn Fn(&AiEvent) + Send + Sync>,
+}
+
+/// Monotonic stamp identifying one terminal completion of a host subtask so each finished attempt
+/// or follow-up wakes the lead exactly once without duplicate notifications on sibling updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct SubtaskStamp {
+    pub attempts: u32,
+    pub input_version: usize,
+    pub evidence_len: usize,
+}
+
+pub(crate) fn subtask_stamp(sub: &rove_ops::OpsSubtask) -> SubtaskStamp {
+    SubtaskStamp {
+        attempts: sub.attempts,
+        input_version: sub.input_version,
+        evidence_len: sub.evidence.len(),
+    }
 }
 
 #[derive(Clone)]
@@ -469,6 +488,12 @@ pub(crate) fn can_wake_lead(task: &OpsTask) -> bool {
             .any(|sub| sub.state != OpsTaskState::Cancelled)
 }
 
+pub(crate) fn can_wake_lead_subtask(task: &OpsTask, sub: &rove_ops::OpsSubtask) -> bool {
+    task.source == TaskSource::User
+        && !active_state(&sub.state)
+        && sub.state != OpsTaskState::Cancelled
+}
+
 pub(crate) fn task_status_summary(state: &AppState, task: &OpsTask) -> Value {
     build_task_summary(task, None, |id| host_name(state, id), None)
 }
@@ -536,7 +561,8 @@ fn build_task_summary(
                 match sub.evidence.last().map(read) {
                     Some(Ok(body)) => add_host_report(&mut summary, &body),
                     Some(Err(_)) => summary["report_error"] = json!("Could not read encrypted host evidence."),
-                    None => summary["report_error"] = json!("No host evidence was recorded."),
+                    None if !active_state(&sub.state) => summary["report_error"] = json!("No host evidence was recorded."),
+                    None => {}
                 }
             }
             summary
@@ -796,7 +822,9 @@ pub async fn dispatch(
     Ok(task)
 }
 
-/// Starts queued workers only. Interrupted, blocked and pending-approval tasks require explicit input.
+/// Starts queued workers and reacts immediately when completed or failed subtasks are requeued
+/// with follow-up input, without blocking on slower sibling hosts. Notifies the lead as soon as
+/// each individual subtask settles.
 pub fn kick(app: &AppHandle, id: OpsTaskId) {
     let ops = app.state::<AppState>().ops.clone();
     let claim = match ops.claim_task(id) {
@@ -805,29 +833,77 @@ pub fn kick(app: &AppHandle, id: OpsTaskId) {
     };
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
+        let mut changes = ops.subscribe();
         let mut running = tokio::task::JoinSet::new();
-        let ready = ops.get(id).and_then(|task| {
-            if task.state != OpsTaskState::Cancelled {
-                for target in &task.scope.targets {
-                    ops.ensure_subtask(id, target.host_id, &target.fingerprint)?;
+        let mut spawned = std::collections::BTreeSet::<OpsSubtaskId>::new();
+
+        let spawn_ready = |running: &mut tokio::task::JoinSet<OpsSubtaskId>,
+                           spawned: &mut std::collections::BTreeSet<OpsSubtaskId>| {
+            let ready = ops.get(id).and_then(|task| {
+                if task.state != OpsTaskState::Cancelled {
+                    for target in &task.scope.targets {
+                        ops.ensure_subtask(id, target.host_id, &target.fingerprint)?;
+                    }
+                }
+                ops.get(id)
+            });
+            if let Ok(task) = ready
+                && task.state != OpsTaskState::Cancelled
+            {
+                for sub in &task.subtasks {
+                    if sub.state == OpsTaskState::Queued && spawned.insert(sub.id) {
+                        let sub_id = sub.id;
+                        let worker_app = app.clone();
+                        running.spawn(async move {
+                            run_worker(worker_app, id, sub_id).await;
+                            sub_id
+                        });
+                    }
                 }
             }
-            ops.get(id)
-        });
-        if let Ok(task) = ready
-            && task.state != OpsTaskState::Cancelled
-        {
-            for sub in task
-                .subtasks
-                .iter()
-                .filter(|sub| sub.state == OpsTaskState::Queued)
-            {
-                running.spawn(run_worker(app.clone(), id, sub.id));
-            }
-        }
-        while let Some(result) = running.join_next().await {
-            if let Err(error) = result {
-                tracing::error!(%error, "operations worker stopped unexpectedly");
+        };
+
+        spawn_ready(&mut running, &mut spawned);
+        while !running.is_empty() {
+            tokio::select! {
+                Some(result) = running.join_next() => {
+                    match result {
+                        Ok(finished_sub) => {
+                            spawned.remove(&finished_sub);
+                            // Spawn immediately if the worker self-requeued follow-up input.
+                            spawn_ready(&mut running, &mut spawned);
+                            if let Ok(task) = ops.get(id)
+                                && let Ok(sub) = task.subtask(finished_sub)
+                                && can_wake_lead_subtask(&task, sub)
+                            {
+                                ai::notify_ops_subtask_settled(
+                                    &app,
+                                    &task.conversation,
+                                    task.id,
+                                    sub.id,
+                                    subtask_stamp(sub),
+                                )
+                                .await;
+                            }
+                        }
+                        Err(error) => {
+                            tracing::error!(%error, "operations worker stopped unexpectedly");
+                        }
+                    }
+                }
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        while let Some(result) = running.join_next().await {
+                            if let Err(error) = result {
+                                tracing::error!(%error, "operations worker stopped unexpectedly");
+                            }
+                        }
+                        break;
+                    }
+                    // Immediately dispatch any newly queued host (e.g. follow-up sent to a
+                    // completed host while sibling hosts are still running).
+                    spawn_ready(&mut running, &mut spawned);
+                }
             }
         }
         if let Err(error) = publish_report(&app, id) {
@@ -846,7 +922,18 @@ pub fn kick(app: &AppHandle, id: OpsTaskId) {
         {
             kick(&app, id);
         } else if can_wake_lead(&task) {
-            ai::notify_ops_task_settled(&app, &task.conversation, task.id, task.revision).await;
+            for sub in &task.subtasks {
+                if can_wake_lead_subtask(&task, sub) {
+                    ai::notify_ops_subtask_settled(
+                        &app,
+                        &task.conversation,
+                        task.id,
+                        sub.id,
+                        subtask_stamp(sub),
+                    )
+                    .await;
+                }
+            }
         }
     });
 }
@@ -1059,16 +1146,24 @@ async fn execute_worker(
         text
     };
     let mut followup_index = 0;
+    let mut followup_texts = Vec::new();
     for reference in sub.inputs.iter().skip(consumed) {
         let followup: Followup = read_private(&state, reference)?;
         if followup.host_ids.contains(&sub.host_id) {
             followup_index += 1;
+            followup_texts.push(followup.text.clone());
             text.push_str(&format!(
                 "\n\nUser follow-up {followup_index}:\n{}",
                 followup.text
             ));
         }
     }
+    let is_followup = !followup_texts.is_empty();
+    let display_task = if is_followup {
+        followup_texts.join("\n")
+    } else {
+        initial.task.clone()
+    };
     let session = sub
         .session
         .clone()
@@ -1129,7 +1224,8 @@ async fn execute_worker(
         WorkerSpec {
             task_id: id,
             subtask_id: sub_id,
-            display_task: initial.task,
+            display_task,
+            followup: is_followup,
             session,
             checkpoint,
             persist,
@@ -1624,12 +1720,21 @@ mod tests {
             summary["subtasks"][1]["report"]
         );
         assert!(can_wake_lead(&task));
+        assert!(can_wake_lead_subtask(&task, &task.subtasks[0]));
         task.subtasks[0].state = OpsTaskState::WaitingApproval;
         assert!(!can_wake_lead(&task));
+        assert!(!can_wake_lead_subtask(&task, &task.subtasks[0]));
+        assert!(can_wake_lead_subtask(&task, &task.subtasks[1]));
+        // Active siblings without evidence yet do not emit a bogus missing-evidence error.
+        task.subtasks[0].evidence.clear();
+        let partial = build_task_summary(&task, None, |_| "Saved host".into(), Some(&reader));
+        assert_eq!(partial["settled"], false);
+        assert!(partial["subtasks"][0].get("report_error").is_none());
         for sub in &mut task.subtasks {
             sub.state = OpsTaskState::Cancelled;
         }
         assert!(!can_wake_lead(&task));
+        assert!(!can_wake_lead_subtask(&task, &task.subtasks[0]));
         task.subtasks.pop();
         assert!(!settled(&task));
     }

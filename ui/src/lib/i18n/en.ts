@@ -752,6 +752,7 @@ export const en = {
   'ai.subagents.status.cancelled': 'Stopped',
   'ai.subagents.status.history': 'History',
   'ai.subagents.delegatedTask': 'Assigned task',
+  'ai.subagents.followup': 'Follow-up',
   'ai.subagents.loading': 'Loading sub-agent history…',
   'ai.subagents.empty': 'No transcript recorded yet.',
   'ai.subagents.footer': 'Managed by the Operations Lead. Send follow-up instructions in the lead conversation.',

@@ -1582,7 +1582,7 @@ export type ExternalEvent = { id: string; context: AiContext; agent: string; hos
 /** A sub-agent of the fleet lead started on a host, or one ended. */
 export type SubtaskEndState = 'completed' | 'failed' | 'blocked' | 'cancelled' | 'interrupted';
 export type SubtaskEvent =
-  | { parent: string; id: string; host: string; host_id: string; task: string; task_id: string; subtask_id: string }
+  | { parent: string; id: string; host: string; host_id: string; task: string; task_id: string; subtask_id: string; followup?: boolean }
   | { id: string; parent?: string | null; ended: true; state?: SubtaskEndState; summary?: string | null };
 
 export function onAiSubtask(handler: (event: SubtaskEvent) => void): Promise<UnlistenFn> {

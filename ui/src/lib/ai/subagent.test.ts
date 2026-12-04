@@ -54,6 +54,18 @@ test('dispatch keeps the worker separate and retries update the original lead ca
   assert.deepEqual([...topLevel.keys()], ['fleet']);
   startSubagent(subagents, { ...dispatch, id: 'other-worker' }, worker, lead.items);
   assert.equal(lead.items.length, 2);
+
+  // A follow-up on the same worker appends a new clickable card without overwriting the earlier one.
+  const followup = startSubagent(
+    subagents,
+    { ...dispatch, task: 'Also check /var/log/nginx', host: 'DB', followup: true },
+    worker,
+    lead.items,
+  );
+  assert.equal(followup, first);
+  assert.equal(lead.items.length, 3);
+  assert.deepEqual(lead.items[0], { kind: 'subtask', id: 'worker', host: 'DB', task: 'Check free inodes' });
+  assert.deepEqual(lead.items[2], { kind: 'subtask', id: 'worker', host: 'DB', task: 'Also check /var/log/nginx', followup: true });
 });
 
 test('lead replacement clears both live and resumed workers and their selection', () => {

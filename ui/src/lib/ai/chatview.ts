@@ -145,7 +145,7 @@ export type ChatItem =
   /** The earlier conversation was summarized to stay within the context window. */
   | { kind: 'compacted'; summary: string }
   /** The fleet lead handed `task` to sub-agent conversation `id` on `host`. */
-  | { kind: 'subtask'; id: string; host: string; task: string };
+  | { kind: 'subtask'; id: string; host: string; task: string; followup?: boolean };
 
 export type OperationItem = Extract<ChatItem, { kind: 'operation' }>;
 export type ToolItem = Extract<ChatItem, { kind: 'tool' }>;

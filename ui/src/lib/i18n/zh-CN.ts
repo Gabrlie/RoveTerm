@@ -836,6 +836,7 @@ export const zhCN: Messages = {
   'ai.subagents.status.cancelled': '已停止',
   'ai.subagents.status.history': '历史记录',
   'ai.subagents.delegatedTask': '分配的任务',
+  'ai.subagents.followup': '补充',
   'ai.subagents.loading': '正在加载子代理记录…',
   'ai.subagents.empty': '暂无会话记录。',
   'ai.subagents.footer': '由运维总管调度执行；如需追加指令，请在左侧总管对话中发送。',

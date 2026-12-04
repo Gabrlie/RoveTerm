@@ -42,9 +42,20 @@ export function startSubagent<T extends SubagentState>(
   subagents.set(event.id, chat);
 
   if (leadItems) {
-    const card = leadItems.find((item) => item.kind === 'subtask' && item.id === event.id);
-    if (card?.kind === 'subtask') Object.assign(card, { task: event.task, host: event.host });
-    else leadItems.push({ kind: 'subtask', id: event.id, task: event.task, host: event.host });
+    if (event.followup) {
+      leadItems.push({ kind: 'subtask', id: event.id, task: event.task, host: event.host, followup: true });
+    } else {
+      let card: Extract<ChatItem, { kind: 'subtask' }> | undefined;
+      for (let i = leadItems.length - 1; i >= 0; i -= 1) {
+        const candidate = leadItems[i];
+        if (candidate?.kind === 'subtask' && candidate.id === event.id && !candidate.followup) {
+          card = candidate;
+          break;
+        }
+      }
+      if (card) Object.assign(card, { task: event.task, host: event.host });
+      else leadItems.push({ kind: 'subtask', id: event.id, task: event.task, host: event.host });
+    }
   }
   return chat;
 }

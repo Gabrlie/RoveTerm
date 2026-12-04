@@ -676,13 +676,14 @@
         {:else if item.kind === 'subtask'}
           {@const sub = ai.subagent(item.id)}
           {@const opsSub = ops.subtaskBySession(target.id ?? target.resumeId, item.id)}
-          {@const status = sub ? statusOf(sub) : subagentStatus({ historical: true, ended: true, waiting: 0, finalState: null }, opsSub?.state)}
-          {@const detail = sub && isSubagentActive(sub) ? latestActivity(sub.items) ?? item.task : opsSub?.summary ?? opsSub?.error ?? sub?.summary ?? item.task}
+          {@const superseded = target.items.slice(row.key + 1).some((later) => later.kind === 'subtask' && later.id === item.id)}
+          {@const status = superseded ? 'completed' : sub ? statusOf(sub) : subagentStatus({ historical: true, ended: true, waiting: 0, finalState: null }, opsSub?.state)}
+          {@const detail = superseded ? item.task : sub && isSubagentActive(sub) ? latestActivity(sub.items) ?? item.task : opsSub?.summary ?? opsSub?.error ?? sub?.summary ?? item.task}
           <button type="button" class="dispatch {status}" class:active={selectedSubagent?.id === item.id} aria-pressed={selectedSubagent?.id === item.id} onclick={() => inspectSubagent(item.id, item.host)}>
-            <span class="dispatch-host" title={item.host}><Icon name="server" size={13} /><strong>{shortHostName(item.host)}</strong></span>
+            <span class="dispatch-host" title={item.host}><Icon name="server" size={13} /><strong>{shortHostName(item.host)}</strong>{#if item.followup}<span class="dispatch-tag">{t('ai.subagents.followup')}</span>{/if}</span>
             <span class="dispatch-task" title={detail}>{detail}</span>
             <span class="dispatch-status"><span class="work-dot" class:pulsing={status === 'running'} aria-hidden="true"></span>{t(`ai.subagents.status.${status}`)}</span>
-            {#if sub && sub.waiting > 0}<span class="sub-badge" aria-label={t('ai.subagents.waitingCount', { n: sub.waiting })}>{sub.waiting}</span>{/if}
+            {#if !superseded && sub && sub.waiting > 0}<span class="sub-badge" aria-label={t('ai.subagents.waitingCount', { n: sub.waiting })}>{sub.waiting}</span>{/if}
             <span class="inspect">{t('ai.subagents.inspect')}<Icon name="chevron" size={12} /></span>
           </button>
         {:else if item.kind === 'notice'}
@@ -1504,6 +1505,16 @@
   .dispatch:hover, .dispatch.active { background: var(--accent-soft); }
   .dispatch.active { border-color: var(--accent); }
   .dispatch-host, .inspect { display: flex; align-items: center; gap: var(--space-1); }
+  .dispatch-tag {
+    flex: none;
+    padding: 0 5px;
+    border-radius: var(--radius-pill);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 10px;
+    font-weight: 500;
+    line-height: 1.5;
+  }
   .dispatch-host strong, .dispatch-task {
     white-space: nowrap;
     overflow: hidden;
