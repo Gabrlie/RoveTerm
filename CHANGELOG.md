@@ -5,6 +5,20 @@ This file documents notable changes to RoveTerm in both Simplified Chinese and E
 
 ## [Unreleased]
 
+## [0.3.1-beta.2] - 2026-12-05
+
+### 中文更新日志
+
+- **自动模式 AI 审阅器重构与 Shell 静态风险修复**：借鉴并适配 DeepSeek Harness（MIT）自动审阅策略、信源权限模型与严格 JSON 风险裁决协议，在审批卡片与审计记录中直接呈现真实拒绝/失败原因并移除非校准模型审阅器的虚假「置信度 100%」提示（置信度阈值设置仅对 Jev 生效）；修复 `for`/`while`/`until` 循环结构、Bash 虚拟套接字（`/dev/tcp/*`、`/dev/udp/*`）及 `getfacl`/`lsattr`/`getfattr`/`findmnt`/`mountpoint` 与 `zpool`/`zfs`/`sysctl`/`resolvectl` 只读子命令误报，并修正 AI 工具输出块左缩进使其与命令栏对齐。
+- **双模式联网搜索（默认 `auto`，支持 DeepSeek 官方搜索接口）**：新增统一联网搜索能力，支持服务商原生联网搜索（OpenAI Responses `web_search`、Anthropic `web_search_20250305`、OpenAI Chat `web_search_options` 含 400 自动回退）以及外部搜索工具 `web_search`（覆盖 DeepSeek 官方搜索接口、Tavily、Brave、Exa、博查与自建 SearXNG）；默认 `auto` 模式自动优先外部搜索并支持直接复用已保存的官方 DeepSeek Provider Key，所有搜索均以 `ai/web_search` 记入审计日志。
+- **运维总管单子代理即时唤醒、补充任务即时续跑与可点击卡片**：任一子代理进入终态后立即唤醒运维总管，由总管决定立即派发后续任务、追加补充要求或调用 `wait_for_subtasks` 保持静默等待其余运行中子代理；修复向已完成子代理发送补充要求（`task_input`）被其他慢主机阻塞在排队状态的问题；总管时间线现为补充要求展示带「补充」标识的可点击卡片，保留历史派发快照且点击均可进入对应子代理视图。
+
+### English Changelog
+
+- **Overhauled Auto-Mode AI Reviewer & Static Shell Risk Fixes**: Adapted DeepSeek Harness's (MIT) auto-review authorization policy, source-role authority model, and strict JSON risk/decision protocol, surfacing real decline/failure reasons in approval cards and audit logs while eliminating bogus "100% confidence" prompts on non-calibrated model reviewers (confidence threshold now applies only to Jev). Fixed false positives for POSIX `for`/`while`/`until` loops, Bash virtual sockets (`/dev/tcp/*`, `/dev/udp/*`), and read-only commands (`getfacl`, `lsattr`, `getfattr`, `findmnt`, `mountpoint`, and read-only `zpool`/`zfs`/`sysctl`/`resolvectl` subcommands), and aligned AI tool output blocks flush with command rows.
+- **Dual-Mode Web Search (Default `auto`, Including DeepSeek Official Search API)**: Added unified web search combining provider-native search (OpenAI Responses `web_search`, Anthropic `web_search_20250305`, and OpenAI Chat `web_search_options` with sticky 400 fallback) and external `web_search` tool providers (DeepSeek Official Search API, Tavily, Brave, Exa, Bocha, and self-hosted SearXNG). Default `auto` mode automatically prefers external search and can reuse a saved official DeepSeek provider API key, recording all searches in the journal as `ai/web_search`.
+- **Reactive Per-Subtask Fleet Lead Wakeup, Immediate Follow-Up Dispatch & Clickable Cards**: Wakes the Fleet Lead immediately whenever an individual sub-agent settles so the Lead can dispatch dependent tasks/follow-ups right away or stay silent via `wait_for_subtasks` while remaining hosts finish. Fixed follow-up instructions (`task_input`) sent to already-completed sub-agents getting queued behind slower siblings, and added clickable "Follow-up" dispatch cards to the Lead timeline alongside preserved snapshot cards.
+
 ## [0.3.1-beta.1] - 2026-12-04
 
 ### 中文更新日志
