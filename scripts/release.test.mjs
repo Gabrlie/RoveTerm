@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import {
   buildAndroidManifest,
   buildGhReleaseCommand,
+  buildGhReleaseUpdateCommands,
   buildLatestManifest,
   bumpWorkspaceVersion,
   collectArtifacts,
@@ -266,6 +267,51 @@ describe('scripts/release.mjs', () => {
     assert.ok(betaGh.includes('--prerelease'));
     assert.ok(!betaGh.includes('--latest'));
     assert.ok(betaGh.includes('--target'));
+
+    const betaUpdate = buildGhReleaseUpdateCommands({
+      tag: 'v0.3.1-beta.1',
+      title: 'RoveTerm v0.3.1-beta.1',
+      notesFile: 'notes.md',
+      files: ['latest.json', 'latest-android.json'],
+      draft: true,
+      channel: 'beta',
+    });
+    assert.deepEqual(betaUpdate.editArgs, [
+      'release',
+      'edit',
+      'v0.3.1-beta.1',
+      '--repo',
+      'Gabrlie/RoveTerm',
+      '--title',
+      'RoveTerm v0.3.1-beta.1',
+      '--notes-file',
+      'notes.md',
+      '--draft=true',
+      '--prerelease=true',
+    ]);
+    assert.deepEqual(betaUpdate.uploadArgs, [
+      'release',
+      'upload',
+      'v0.3.1-beta.1',
+      'latest.json',
+      'latest-android.json',
+      '--repo',
+      'Gabrlie/RoveTerm',
+      '--clobber',
+    ]);
+
+    const stableUpdate = buildGhReleaseUpdateCommands({
+      tag: 'v0.3.1',
+      title: 'RoveTerm v0.3.1',
+      notesFile: 'notes.md',
+      files: [],
+      draft: false,
+      channel: 'stable',
+    });
+    assert.ok(stableUpdate.editArgs.includes('--draft=false'));
+    assert.ok(stableUpdate.editArgs.includes('--prerelease=false'));
+    assert.ok(stableUpdate.editArgs.includes('--latest'));
+    assert.equal(stableUpdate.uploadArgs, null);
 
     withTempDir((dir) => {
       const debugDir = join(dir, 'aarch64', 'debug');

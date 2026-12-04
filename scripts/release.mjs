@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// Local manual build & GitHub Release helper (replaces GitHub Actions).
+// Release helper for both GitHub Actions workflows and local manual `gh` publishing.
 // Manages synchronized workspace versions, Tauri v2 signed latest.json manifests,
 // Android latest-android.json manifests, SHA-256 checksums and FlClash-style
-// bilingual Release Notes for `gh release create / upload`.
+// bilingual Release Notes for `gh release create / edit / upload`.
 
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -823,6 +823,39 @@ export function buildGhReleaseCommand({
   return args;
 }
 
+/** Builds `gh release edit` and `gh release upload --clobber` args for idempotent `--upsert`. */
+export function buildGhReleaseUpdateCommands({
+  tag,
+  title,
+  notesFile,
+  files,
+  repo = DEFAULT_REPO,
+  draft = false,
+  prerelease = false,
+  channel = null,
+}) {
+  const isPrerelease = channel ? channel === 'beta' : prerelease;
+  const editArgs = [
+    'release',
+    'edit',
+    tag,
+    '--repo',
+    repo,
+    '--title',
+    title,
+    '--notes-file',
+    notesFile,
+    `--draft=${draft}`,
+    `--prerelease=${isPrerelease}`,
+  ];
+  if (!draft && channel === 'stable') {
+    editArgs.push('--latest');
+  }
+  const uploadArgs =
+    files.length > 0 ? ['release', 'upload', tag, ...files, '--repo', repo, '--clobber'] : null;
+  return { editArgs, uploadArgs };
+}
+
 function shellQuote(arg) {
   return /^[A-Za-z0-9_./:@=-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, `'\\''`)}'`;
 }
@@ -899,6 +932,7 @@ function parsePrepareFlags(args) {
     previousTag: null,
     dryRun: false,
     publish: false,
+    upsert: false,
     draft: false,
     prerelease: false,
   };
@@ -942,6 +976,9 @@ function parsePrepareFlags(args) {
         break;
       case '--publish':
         options.publish = true;
+        break;
+      case '--upsert':
+        options.upsert = true;
         break;
       case '--draft':
         options.draft = true;
@@ -1099,10 +1136,45 @@ async function runPrepare(rootDir, rawArgs) {
   console.log(`  gh ${ghArgs.map(shellQuote).join(' ')}\n`);
 
   if (opts.publish) {
-    const result = spawnSync('gh', ghArgs, { cwd: rootDir, stdio: 'inherit' });
-    if (result.error) throw result.error;
-    if (result.status !== 0) {
-      throw new Error(`gh release create 退出码 ${result.status}`);
+    let releaseExists = false;
+    if (opts.upsert) {
+      const probe = spawnSync('gh', ['release', 'view', tag, '--repo', opts.repo], {
+        cwd: rootDir,
+        stdio: 'ignore',
+      });
+      if (probe.error) throw probe.error;
+      releaseExists = probe.status === 0;
+    }
+
+    if (releaseExists) {
+      const { editArgs, uploadArgs } = buildGhReleaseUpdateCommands({
+        tag,
+        title: `RoveTerm ${tag}`,
+        notesFile: relative(rootDir, notesFile),
+        files: releaseAssets.map((file) => relative(rootDir, file)),
+        repo: opts.repo,
+        draft: opts.draft,
+        prerelease,
+        channel,
+      });
+      const editResult = spawnSync('gh', editArgs, { cwd: rootDir, stdio: 'inherit' });
+      if (editResult.error) throw editResult.error;
+      if (editResult.status !== 0) {
+        throw new Error(`gh release edit 退出码 ${editResult.status}`);
+      }
+      if (uploadArgs) {
+        const uploadResult = spawnSync('gh', uploadArgs, { cwd: rootDir, stdio: 'inherit' });
+        if (uploadResult.error) throw uploadResult.error;
+        if (uploadResult.status !== 0) {
+          throw new Error(`gh release upload 退出码 ${uploadResult.status}`);
+        }
+      }
+    } else {
+      const result = spawnSync('gh', ghArgs, { cwd: rootDir, stdio: 'inherit' });
+      if (result.error) throw result.error;
+      if (result.status !== 0) {
+        throw new Error(`gh release create 退出码 ${result.status}`);
+      }
     }
   }
 }
@@ -1112,7 +1184,7 @@ function usage() {
     'Usage:',
     '  node scripts/release.mjs bump <version> [--channel stable|beta]',
     '  node scripts/release.mjs bump --channel <stable|beta> [--major|--minor|--patch] [--base X.Y.Z]',
-    '  node scripts/release.mjs prepare [--channel stable|beta] [--tag vX.Y.Z] [--target <ref>] [--from <dir>...] [--merge-latest <path|url>] [--merge-android <path|url>] [--out <dir>] [--prev-tag <tag>] [--dry-run] [--publish] [--draft] [--prerelease]',
+    '  node scripts/release.mjs prepare [--channel stable|beta] [--tag vX.Y.Z] [--target <ref>] [--from <dir>...] [--merge-latest <path|url>] [--merge-android <path|url>] [--out <dir>] [--prev-tag <tag>] [--dry-run] [--publish] [--upsert] [--draft] [--prerelease]',
   ].join('\n');
 }
 

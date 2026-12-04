@@ -1,0 +1,604 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.3.1-beta.1; defaults to Cargo.toml version)'
+        required: false
+        type: string
+        default: ''
+      draft:
+        description: 'Save release as Draft for manual review before publishing'
+        required: false
+        type: boolean
+        default: true
+      platforms:
+        description: 'Platforms to build: all, or comma-separated subset (macos,windows-x64,windows-arm64,linux-x64,linux-arm64,android)'
+        required: false
+        type: string
+        default: 'all'
+      publish_release:
+        description: 'Create/update GitHub Release with release.mjs'
+        required: false
+        type: boolean
+        default: true
+      require_signing:
+        description: 'Require Tauri updater & Android keystore signing secrets'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Preflight & Matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      channel: ${{ steps.meta.outputs.channel }}
+      draft: ${{ steps.meta.outputs.draft }}
+      publish_release: ${{ steps.meta.outputs.publish_release }}
+      require_signing: ${{ steps.meta.outputs.require_signing }}
+      run_macos: ${{ steps.meta.outputs.run_macos }}
+      run_android: ${{ steps.meta.outputs.run_android }}
+      windows_matrix: ${{ steps.meta.outputs.windows_matrix }}
+      linux_matrix: ${{ steps.meta.outputs.linux_matrix }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Resolve release metadata & validate secrets
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_PLATFORMS: ${{ inputs.platforms }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+          INPUT_REQUIRE_SIGNING: ${{ inputs.require_signing }}
+          HAS_TAURI_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          HAS_ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+          HAS_ANDROID_STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
+          HAS_ANDROID_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS != '' }}
+          HAS_ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD != '' }}
+        run: |
+          node --input-type=module - <<'EOF'
+          import { appendFileSync, readFileSync } from 'node:fs';
+          import { inferChannel, parseVersion, readWorkspaceVersion } from './scripts/release.mjs';
+
+          const out = process.env.GITHUB_OUTPUT;
+          const setOut = (key, value) => appendFileSync(out, `${key}=${value}\n`);
+
+          const workspaceVersion = readWorkspaceVersion(process.cwd());
+          const pkgVersion = parseVersion(JSON.parse(readFileSync('package.json', 'utf8')).version);
+          if (pkgVersion !== workspaceVersion) {
+            throw new Error(`Version mismatch: Cargo.toml=${workspaceVersion} vs package.json=${pkgVersion}`);
+          }
+
+          const isDispatch = process.env.EVENT_NAME === 'workflow_dispatch';
+          const rawTag = isDispatch
+            ? (process.env.INPUT_TAG?.trim() || `v${workspaceVersion}`)
+            : process.env.REF_NAME;
+          const version = parseVersion(rawTag);
+          const tag = rawTag.startsWith('v') ? rawTag : `v${version}`;
+
+          if (version !== workspaceVersion) {
+            throw new Error(
+              `Tag ${tag} (${version}) does not match Cargo.toml workspace version (${workspaceVersion}). Run pnpm release:bump first.`,
+            );
+          }
+
+          const channel = inferChannel(version);
+          const draft = isDispatch ? String(process.env.INPUT_DRAFT !== 'false') : 'true';
+          const publishRelease = isDispatch ? String(process.env.INPUT_PUBLISH !== 'false') : 'true';
+          const requireSigning = isDispatch ? String(process.env.INPUT_REQUIRE_SIGNING !== 'false') : 'true';
+
+          const allPlatforms = ['macos', 'windows-x64', 'windows-arm64', 'linux-x64', 'linux-arm64', 'android'];
+          const rawPlatforms = (isDispatch ? process.env.INPUT_PLATFORMS : 'all')?.trim() || 'all';
+          const selected = rawPlatforms.toLowerCase() === 'all'
+            ? new Set(allPlatforms)
+            : new Set(rawPlatforms.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean));
+
+          for (const item of selected) {
+            if (!allPlatforms.includes(item)) {
+              throw new Error(`Unsupported platform "${item}". Allowed: all or ${allPlatforms.join(', ')}`);
+            }
+          }
+          if (selected.size === 0) {
+            throw new Error('No build platforms selected.');
+          }
+
+          const windowsMatrix = [];
+          if (selected.has('windows-x64')) {
+            windowsMatrix.push({ arch: 'x64', runner: 'windows-latest', target: 'x86_64-pc-windows-msvc' });
+          }
+          if (selected.has('windows-arm64')) {
+            windowsMatrix.push({ arch: 'arm64', runner: 'windows-11-arm', target: 'aarch64-pc-windows-msvc' });
+          }
+
+          const linuxMatrix = [];
+          if (selected.has('linux-x64')) {
+            linuxMatrix.push({ arch: 'x64', runner: 'ubuntu-24.04', target: 'x86_64-unknown-linux-gnu' });
+          }
+          if (selected.has('linux-arm64')) {
+            linuxMatrix.push({ arch: 'arm64', runner: 'ubuntu-24.04-arm', target: 'aarch64-unknown-linux-gnu' });
+          }
+
+          const anyDesktop = selected.has('macos') || windowsMatrix.length > 0 || linuxMatrix.length > 0;
+          const runAndroid = selected.has('android');
+
+          if (requireSigning === 'true') {
+            const missing = [];
+            if (anyDesktop && process.env.HAS_TAURI_KEY !== 'true') {
+              missing.push('TAURI_SIGNING_PRIVATE_KEY');
+            }
+            if (runAndroid) {
+              if (process.env.HAS_ANDROID_KEYSTORE !== 'true') missing.push('ANDROID_KEYSTORE_BASE64');
+              if (process.env.HAS_ANDROID_STORE_PASS !== 'true') missing.push('ANDROID_KEYSTORE_PASSWORD');
+              if (process.env.HAS_ANDROID_ALIAS !== 'true') missing.push('ANDROID_KEY_ALIAS');
+              if (process.env.HAS_ANDROID_KEY_PASS !== 'true') missing.push('ANDROID_KEY_PASSWORD');
+            }
+            if (missing.length > 0) {
+              throw new Error(
+                `Missing required GitHub Actions Secrets: ${missing.join(', ')}. Configure them via repository settings or gh secret set before triggering a signed release.`,
+              );
+            }
+          }
+
+          setOut('tag', tag);
+          setOut('version', version);
+          setOut('channel', channel);
+          setOut('draft', draft);
+          setOut('publish_release', publishRelease);
+          setOut('require_signing', requireSigning);
+          setOut('run_macos', String(selected.has('macos')));
+          setOut('run_android', String(runAndroid));
+          setOut('windows_matrix', JSON.stringify(windowsMatrix));
+          setOut('linux_matrix', JSON.stringify(linuxMatrix));
+
+          console.log(`Prepared release matrix for ${tag} (${channel}, draft=${draft}, signing=${requireSigning})`);
+          console.log(`Platforms: ${[...selected].join(', ')}`);
+          EOF
+
+  build-macos:
+    name: Build macOS (universal + arm64 + x64)
+    needs: preflight
+    if: needs.preflight.outputs.run_macos == 'true'
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-macos-crates
+          cache-targets: false
+          cache-on-failure: false
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build universal, arm64, and x64 packages
+        env:
+          APPLE_SIGNING_IDENTITY: '-'
+          REQUIRE_SIGNING: ${{ needs.preflight.outputs.require_signing }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ "$REQUIRE_SIGNING" != "true" ]; then
+            printf '{"bundle":{"createUpdaterArtifacts":false}}\n' > "$RUNNER_TEMP/unsigned.conf.json"
+            EXTRA_ARGS=(--config "$RUNNER_TEMP/unsigned.conf.json")
+          fi
+
+          # Build universal first so both arch release binaries are compiled once and reused for arch DMGs.
+          pnpm tauri build --ci --target universal-apple-darwin "${EXTRA_ARGS[@]}"
+          pnpm tauri build --ci --target aarch64-apple-darwin --bundles dmg "${EXTRA_ARGS[@]}"
+          pnpm tauri build --ci --target x86_64-apple-darwin --bundles dmg "${EXTRA_ARGS[@]}"
+
+      - name: Stage macOS artifacts
+        env:
+          REQUIRE_SIGNING: ${{ needs.preflight.outputs.require_signing }}
+        run: |
+          set -euo pipefail
+          mkdir -p \
+            staging/universal-apple-darwin \
+            staging/aarch64-apple-darwin \
+            staging/x86_64-apple-darwin
+
+          cp target/universal-apple-darwin/release/bundle/dmg/*.dmg staging/universal-apple-darwin/
+          cp target/aarch64-apple-darwin/release/bundle/dmg/*.dmg staging/aarch64-apple-darwin/
+          cp target/x86_64-apple-darwin/release/bundle/dmg/*.dmg staging/x86_64-apple-darwin/
+
+          if [ "$REQUIRE_SIGNING" = "true" ]; then
+            cp target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz staging/universal-apple-darwin/
+            cp target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz.sig staging/universal-apple-darwin/
+          fi
+          find staging -type f | sort
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: staging
+          retention-days: 1
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (${{ matrix.arch }})
+    needs: preflight
+    if: needs.preflight.outputs.windows_matrix != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.preflight.outputs.windows_matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-windows-${{ matrix.arch }}-crates
+          cache-targets: false
+          cache-on-failure: false
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Windows NSIS installer
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          REQUIRE_SIGNING: ${{ needs.preflight.outputs.require_signing }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $argsList = @('tauri', 'build', '--ci', '--target', $env:TARGET, '--bundles', 'nsis')
+          if ($env:REQUIRE_SIGNING -ne 'true') {
+            $unsignedCfg = Join-Path $env:RUNNER_TEMP 'unsigned.conf.json'
+            '{"bundle":{"createUpdaterArtifacts":false}}' | Set-Content -Path $unsignedCfg -Encoding utf8
+            $argsList += @('--config', $unsignedCfg)
+          }
+          & pnpm @argsList
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage Windows artifacts
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          REQUIRE_SIGNING: ${{ needs.preflight.outputs.require_signing }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dest = Join-Path 'staging' $env:TARGET
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          $srcDir = Join-Path 'target' "$($env:TARGET)/release/bundle/nsis"
+          Copy-Item -Path (Join-Path $srcDir '*-setup.exe') -Destination $dest
+          if ($env:REQUIRE_SIGNING -eq 'true') {
+            Copy-Item -Path (Join-Path $srcDir '*-setup.exe.sig') -Destination $dest
+          }
+          Get-ChildItem -Recurse -File staging | Select-Object -ExpandProperty FullName
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-${{ matrix.arch }}
+          path: staging
+          retention-days: 1
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux (${{ matrix.arch }})
+    needs: preflight
+    if: needs.preflight.outputs.linux_matrix != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.preflight.outputs.linux_matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            pkg-config \
+            curl \
+            wget \
+            file \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libdbus-1-dev \
+            patchelf \
+            xdg-utils
+          sudo apt-get install -y libfuse2t64 || sudo apt-get install -y libfuse2
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-linux-${{ matrix.arch }}-crates
+          cache-targets: false
+          cache-on-failure: false
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Linux AppImage, deb, and rpm
+        env:
+          TARGET: ${{ matrix.target }}
+          NO_STRIP: 'true'
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+          REQUIRE_SIGNING: ${{ needs.preflight.outputs.require_signing }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ "$REQUIRE_SIGNING" != "true" ]; then
+            printf '{"bundle":{"createUpdaterArtifacts":false}}\n' > "$RUNNER_TEMP/unsigned.conf.json"
+            EXTRA_ARGS=(--config "$RUNNER_TEMP/unsigned.conf.json")
+          fi
+          pnpm tauri build --ci --target "$TARGET" --bundles appimage,deb,rpm "${EXTRA_ARGS[@]}"
+
+      - name: Stage Linux artifacts
+        env:
+          TARGET: ${{ matrix.target }}
+          REQUIRE_SIGNING: ${{ needs.preflight.outputs.require_signing }}
+        run: |
+          set -euo pipefail
+          DEST="staging/$TARGET"
+          mkdir -p "$DEST"
+          BUNDLE_DIR="target/$TARGET/release/bundle"
+
+          cp "$BUNDLE_DIR"/appimage/*.AppImage "$DEST/"
+          cp "$BUNDLE_DIR"/deb/*.deb "$DEST/"
+          cp "$BUNDLE_DIR"/rpm/*.rpm "$DEST/"
+
+          if [ "$REQUIRE_SIGNING" = "true" ]; then
+            cp "$BUNDLE_DIR"/appimage/*.AppImage.sig "$DEST/"
+            cp "$BUNDLE_DIR"/deb/*.deb.sig "$DEST/" || true
+            cp "$BUNDLE_DIR"/rpm/*.rpm.sig "$DEST/" || true
+          fi
+          find staging -type f | sort
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: staging
+          retention-days: 1
+          if-no-files-found: error
+
+  build-android:
+    name: Build Android (arm64)
+    needs: preflight
+    if: needs.preflight.outputs.run_android == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+
+      - name: Install Android SDK 37 & NDK 28
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$(command -v sdkmanager || echo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager")"
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+          if "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --list 2>/dev/null | grep -q 'platforms;android-37\.0'; then
+            PLATFORM_PKG="platforms;android-37.0"
+          else
+            PLATFORM_PKG="platforms;android-37"
+          fi
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install \
+            "$PLATFORM_PKG" \
+            "build-tools;37.0.0" \
+            "ndk;28.2.13676358"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-android-crates
+          cache-targets: false
+          cache-on-failure: false
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Decode Android release keystore
+        if: needs.preflight.outputs.require_signing == 'true'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_PATH="$RUNNER_TEMP/roveterm-release.keystore"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+          echo "ROVETERM_ANDROID_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+
+      - name: Build Android ARM64 APK
+        env:
+          ROVETERM_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ROVETERM_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ROVETERM_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: pnpm tauri android build --apk --target aarch64 --split-per-abi --ci
+
+      - name: Clean temporary Android keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/roveterm-release.keystore"
+
+      - name: Stage Android APK
+        env:
+          REQUIRE_SIGNING: ${{ needs.preflight.outputs.require_signing }}
+        run: |
+          set -euo pipefail
+          mkdir -p staging/android-arm64-v8a
+          APK_DIR="src-tauri/gen/android/app/build/outputs/apk/arm64/release"
+          if [ "$REQUIRE_SIGNING" = "true" ]; then
+            cp "$APK_DIR"/app-arm64-release.apk staging/android-arm64-v8a/
+          else
+            cp "$APK_DIR"/*.apk staging/android-arm64-v8a/
+          fi
+          find staging -type f | sort
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android-arm64
+          path: staging
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    name: Assemble & Publish Release
+    needs:
+      - preflight
+      - build-macos
+      - build-windows
+      - build-linux
+      - build-android
+    if: >-
+      always() &&
+      needs.preflight.result == 'success' &&
+      needs.preflight.outputs.publish_release == 'true' &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Download platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: ci-artifacts
+          merge-multiple: true
+
+      - name: Inspect downloaded artifacts
+        run: find ci-artifacts -type f | sort
+
+      - name: Prepare manifests & publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          CHANNEL: ${{ needs.preflight.outputs.channel }}
+          DRAFT: ${{ needs.preflight.outputs.draft }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          ARGS=(
+            scripts/release.mjs
+            prepare
+            --tag "$TAG"
+            --channel "$CHANNEL"
+            --repo "$REPO"
+            --from ci-artifacts
+            --out "dist/release/$TAG"
+            --publish
+            --upsert
+          )
+          if [ "$DRAFT" = "true" ]; then
+            ARGS+=(--draft)
+          fi
+          if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            ARGS+=(--target "$SHA")
+          fi
+          node "${ARGS[@]}"
+
+      - name: Write workflow summary
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+          CHANNEL: ${{ needs.preflight.outputs.channel }}
+          DRAFT: ${{ needs.preflight.outputs.draft }}
+          REPO: ${{ github.repository }}
+        run: |
+          {
+            echo "## Release \`$TAG\` ($CHANNEL)"
+            echo ""
+            echo "- Mode: $([ "$DRAFT" = "true" ] && echo 'Draft (review & publish manually)' || echo 'Published')"
+            echo "- Release page: https://github.com/$REPO/releases"
+            echo ""
+            echo "### Uploaded Files"
+            echo '```'
+            ls -lh "dist/release/$TAG"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

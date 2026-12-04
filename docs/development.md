@@ -32,11 +32,31 @@
 
 临时签名的开源安装包未经 Apple 公证。将 RoveTerm 移到「应用程序」后，若 macOS 提示「已损坏，无法打开」，运行 `xattr -cr /Applications/RoveTerm.app` 后重新打开。钥匙串首次读取设备主密钥时会弹窗授权，选“始终允许”后后续启动可自动解锁。
 
-### 版本号与手动签名发布（`gh`）
+### 版本号、GitHub Actions 云端发布与本地签名发布（`gh`）
 
-版本号遵循 SemVer 2.0（`MAJOR.MINOR.PATCH[-prerelease]`），以根目录 `Cargo.toml` 的 `[workspace.package].version` 为单一真源（`src-tauri/tauri.conf.json` 自动继承）：Pre-1.0 阶段仅在新增独立功能模块、跨平台里程碑或配置/同步格式变更时递增 `MINOR`（如 `0.2.0`、`0.3.0`）；缺陷修复、UI 交互打磨与既有子系统的体验重构递增 `PATCH`（如 `0.2.1`）。发版分为**稳定版**（`stable`，无预发布后缀，如 `0.3.0`）与**测试版**（`beta`，带 `-beta.N` 预发布后缀，如 `0.3.0-beta.1`）两个通道：稳定版发布为 GitHub `Latest`，测试版发布为 GitHub `Pre-release`（不覆盖 `Latest`），应用内可在「设置 → 关于 → 更新通道」切换订阅，测试版安装包默认跟踪测试通道并在升级到正式版时平滑过渡。
+版本号遵循 SemVer 2.0（`MAJOR.MINOR.PATCH[-prerelease]`），以根目录 `Cargo.toml` 的 `[workspace.package].version` 为单一真源（`src-tauri/tauri.conf.json` 自动继承）：Pre-1.0 阶段仅在新增独立功能模块、跨平台里程碑或配置/同步格式变更时递增 `MINOR`（如 `0.2.0`、`0.3.0`）；缺陷修复、UI 交互打磨与既有子系统的体验重构递增 `PATCH`（如 `0.2.1`）。发版分为**稳定版**（`stable`，无预发布后缀，如 `0.3.0`）与**测试版**（`beta`，带 `-beta.N` 预发布后缀，如 `0.3.1-beta.1`）两个通道：稳定版发布为 GitHub `Latest`，测试版发布为 GitHub `Pre-release`（不覆盖 `Latest`），应用内可在「设置 → 关于 → 更新通道」切换订阅，测试版安装包默认跟踪测试通道并在升级到正式版时平滑过渡。
 
-本地构建带签名更新包并经 GitHub CLI（`gh`）发布：
+#### GitHub Actions 自动构建与草稿发布（推荐）
+
+仓库提供两个工作流，均运行在公共仓库免费的标准 GitHub-hosted Runner 上：
+
+- **`.github/workflows/ci.yml`**：在 `main`、`release/**` 推送及 PR 时执行快速静态检查（文档检查、`svelte-check`、前端构建、工作流脚本测试与 `cargo clippy --workspace --lib --bins`），不运行耗时测试套件。
+- **`.github/workflows/release.yml`**：监听 `v*` 标签推送及手动 `workflow_dispatch`，并行构建 macOS（Universal / ARM64 / x64）、Windows（x64 / ARM64 NSIS）、Linux（x64 / ARM64 AppImage / deb / rpm）与 Android（ARM64 签名 APK），最终调用 `scripts/release.mjs prepare --publish --upsert --draft` 汇总生成 `latest.json`、`latest-android.json`、`SHA256SUMS.txt` 与双语 `RELEASE_NOTES.md`，默认创建为 GitHub Draft 草稿供人工验收后公开。
+
+云端签名构建需在仓库 Secrets 中配置：
+
+- 桌面端：`TAURI_SIGNING_PRIVATE_KEY`（对应 `src-tauri/tauri.conf.json` 的 `pubkey`；私钥无密码时勿创建 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`）。
+- Android：`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`。
+
+标准发版步骤：
+
+1. 在合规分支（如 `release/v0.3.1-beta.1` 或 `main`）运行 `pnpm release:bump:beta --patch`（或 `pnpm release:bump:stable`）同步更新 `Cargo.toml`、`package.json` 及 `Cargo.lock`，并在 [CHANGELOG.md](../CHANGELOG.md) 补充中英双语更新日志后提交。
+2. 创建带注解标签并推送：`git tag -a v0.3.1-beta.1 -m "RoveTerm v0.3.1-beta.1" && git push origin <branch> v0.3.1-beta.1`。
+3. 等待 `Release` 工作流全部绿色完成后，在 GitHub Releases 核对 Draft 草稿资产与说明，确认无误再公开（或运行 `gh release edit v0.3.1-beta.1 --draft=false`）。
+
+#### 本地手动构建与发布（离线兜底）
+
+如需在本机手动构建带签名更新包并经 GitHub CLI（`gh`）发布：
 
 1. 同步递增版本号：显式指定版本 `pnpm release:bump 0.3.0-beta.1`，或按通道自动递增 `pnpm release:bump:beta`（`0.2.1` → `0.3.0-beta.1` → `0.3.0-beta.2`）/ `pnpm release:bump:stable`（`0.3.0-beta.2` → `0.3.0`，或递增 `PATCH`），并在 [CHANGELOG.md](../CHANGELOG.md) 记录中英双语更新日志。
 2. 签名密钥保存在构建机本机（如 `~/.tauri/roveterm.key`，权限 `0600`），私钥绝不入库。公钥写入 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`。构建时传入 `TAURI_SIGNING_PRIVATE_KEY="$(cat ~/.tauri/roveterm.key)"` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，无密码时传空字符串。打包开源 macOS 版本时同时设置 `APPLE_SIGNING_IDENTITY="-"`。
