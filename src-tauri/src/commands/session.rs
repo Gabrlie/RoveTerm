@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use rove_session::{SessionId, SessionSummary, TermSize};
+use rove_ssh::ShellOptions;
 use tauri::State;
 use tauri::ipc::{Channel, InvokeResponseBody, Response};
 
@@ -68,17 +69,20 @@ pub async fn session_open_ssh(
 ) -> Result<SessionId, CommandError> {
     let size = TermSize::new(cols, rows)?;
     let source = Source::from_args(Some(host_id), None, password, password_kind, remember)?;
+    let Source::Host { host_id, .. } = &source else {
+        return Err(CommandError::new("input.invalid", "expected a saved host"));
+    };
+    let shell_options = ShellOptions::from(&state.vault.host(*host_id)?.shell);
     let progress = Some(progress_to(&on_output));
-    let opened = with_connection(&state, &source, progress, |connection| async move {
-        connection.open_shell(size).await
+    let opened = with_connection(&state, &source, progress, |connection| {
+        let options = shell_options.clone();
+        async move { connection.open_shell_with(size, options).await }
     })
     .await?;
     let id = state
         .sessions
         .attach(opened, Arc::new(ChannelSink(on_output)));
-    if let Source::Host { host_id, .. } = source {
-        crate::commands::forward::autostart(&state, host_id).await;
-    }
+    crate::commands::forward::autostart(&state, *host_id).await;
     Ok(id)
 }
 

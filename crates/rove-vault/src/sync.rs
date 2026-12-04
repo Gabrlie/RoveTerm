@@ -13,8 +13,9 @@ use zeroize::Zeroizing;
 
 use crate::model::now_millis;
 use crate::{
-    AuthMethod, ForwardId, ForwardSpec, HostDraft, HostId, HostOs, HostRoute, KeyId, KeySecret,
-    Preferences, ProviderPrefs, Secret, SnippetDraft, SnippetId, Vault, VaultError,
+    AuthMethod, ForwardId, ForwardSpec, HostDraft, HostId, HostOs, HostRoute, HostShellConfig,
+    KeyId, KeySecret, Preferences, ProviderPrefs, Secret, SnippetDraft, SnippetId, Vault,
+    VaultError,
 };
 
 /// Record kinds, in the order changes are applied (parents first).
@@ -65,6 +66,8 @@ struct HostBody {
     username: String,
     auth: AuthMethod,
     route: HostRoute,
+    #[serde(default, skip_serializing_if = "HostShellConfig::is_default")]
+    pub shell: HostShellConfig,
     tags: Vec<String>,
     os: Option<HostOs>,
     created_at: i64,
@@ -191,6 +194,7 @@ impl Vault {
                 username: host.username,
                 auth: host.auth,
                 route: host.route,
+                shell: host.shell,
                 tags: host.tags,
                 os: host.os,
                 created_at: host.created_at,
@@ -339,17 +343,19 @@ impl Vault {
                     username: host.username,
                     auth: host.auth,
                     route: host.route,
+                    shell: host.shell,
                     tags: host.tags,
                 }
                 .validate()?;
                 let os = host.os.map(HostOs::validate).transpose()?;
                 self.conn.lock().execute(
-                    "INSERT INTO hosts (id, name, group_name, hostname, port, username, auth, tags, route, os, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                    "INSERT INTO hosts (id, name, group_name, hostname, port, username, auth, tags, route, os, created_at, updated_at, shell)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                      ON CONFLICT(id) DO UPDATE SET name = excluded.name, group_name = excluded.group_name,
                          hostname = excluded.hostname, port = excluded.port, username = excluded.username,
                          auth = excluded.auth, tags = excluded.tags, route = excluded.route, os = excluded.os,
-                         created_at = excluded.created_at, updated_at = excluded.updated_at",
+                         created_at = excluded.created_at, updated_at = excluded.updated_at,
+                         shell = excluded.shell",
                     params![
                         host_id.to_string(),
                         draft.name,
@@ -362,7 +368,8 @@ impl Vault {
                         serde_json::to_string(&draft.route)?,
                         os.as_ref().map(serde_json::to_string).transpose()?,
                         host.created_at,
-                        now
+                        now,
+                        draft.shell.storage_json()?
                     ],
                 )?;
             }

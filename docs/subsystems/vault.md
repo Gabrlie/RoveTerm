@@ -61,6 +61,12 @@ pub trait KeyCache: Send + Sync {
 
 保存主机时校验路线：代理地址与端口由 `HostDraft::validate` 检查；跳板机必须是另一台已存在的主机，沿跳板链不能回到自身，链长不超过 `MAX_JUMP_DEPTH`（4）。删除主机时，以它为跳板的主机改为直连。
 
+### 主机 Shell 配置
+
+`HostShellConfig` 存储启动命令、环境变量、shell 导出开关、字符编码和 tmux 目标。启动命令去除首尾空白，最多 4096 字节且不含 NUL。环境变量最多 32 条，名称为去除首尾空白后长度不超过 128 字节的唯一 POSIX 标识符，值最多 2048 字节且不含 NUL、CR 或 LF。编码规范化为小写，默认为 `utf-8`，取值见 `SUPPORTED_ENCODINGS`。tmux 名称最多 64 个 ASCII 字母、数字、下划线或连字符，启用时空会话名取 `main`。远端行为见 [PTY shell](ssh.md#pty-shell)。
+
+结构版本 11 为主机记录增加可空的 JSON 列 `hosts.shell`。默认配置存为 NULL，同步序列化时省略该字段，读取缺少该字段的同步记录时还原默认值。
+
 端口转发规则 `ForwardRule { id, host_id, label, spec, auto_start }` 属于一台主机，不含秘密，锁定时照常可读写。`ForwardSpec` 有三种：
 
 | 类型 | 字段 | 校验 |
@@ -133,6 +139,6 @@ AI key 被删除时写日志（只记 id，不记 key）：用户在设置中移
 
 ## 表结构
 
-`meta`、`hosts`、`host_secrets`（外键级联删除）、`known_hosts`、`forwards`（外键级联删除）、`preferences`、`ssh_keys`、`snippets`。主机的路线和检测到的系统分别以 JSON 存在 `hosts.route`、`hosts.os` 列；`os` 无法解析时按未检测处理。编辑主机不会清除 `os`。结构版本记录在 `PRAGMA user_version`，当前版本为 8；打开旧版本数据库时按版本依次迁移。
+`meta`、`hosts`、`host_secrets`（外键级联删除）、`known_hosts`、`forwards`（外键级联删除）、`preferences`、`ssh_keys`、`snippets`。主机的路线和检测到的系统分别以 JSON 存在 `hosts.route`、`hosts.os` 列；`os` 无法解析时按未检测处理。编辑主机不会清除 `os`。打开数据库时按 `PRAGMA user_version` 依次迁移。
 
 Tailscale 设备身份密封在本机 `preferences` 的 `tailscale_state` 记录，AAD 为 `rove/vault/tailscale-state/v1`。记录存在性在锁定时可读，读写密钥需要解锁。重置凭据会清除身份并将当前设备标记为未配置。

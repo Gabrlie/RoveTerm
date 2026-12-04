@@ -33,8 +33,8 @@ pub use key_cache::OsKeyCache;
 pub use key_cache::{Interaction, KeyCache, KeyCacheError};
 pub use keys::{KeyDraft, KeyId, KeySecret, SshKey};
 pub use model::{
-    AuthMethod, Host, HostDraft, HostId, HostKey, HostOs, HostRoute, KnownHostStatus,
-    ProxyProtocol, Secret,
+    AuthMethod, EnvVar, Host, HostDraft, HostId, HostKey, HostOs, HostRoute, HostShellConfig,
+    KnownHostStatus, ProxyProtocol, SUPPORTED_ENCODINGS, Secret, TmuxConfig,
 };
 pub use prefs::{
     Accent, AgentAuth, AgentPrefs, AgentsPrefs, AiMode, AiPrefs, AppearancePrefs, Bell,

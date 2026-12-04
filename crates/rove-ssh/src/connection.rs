@@ -16,13 +16,16 @@ use russh::client::{self, Handle};
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{ChannelMsg, ChannelWriteHalf, Disconnect};
 use russh_sftp::client::SftpSession;
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::forward::RemoteRoutes;
 use crate::keys;
 use crate::progress::{AuthKind, ConnectStep, Progress, Steps};
-use crate::{AuthSpec, HostKeyRejection, HostKeyVerifier, SftpFs, SshError, SshTarget};
+use crate::shell_options::{TerminalCodec, TerminalEncoder, build_init_script};
+use crate::{
+    AuthSpec, HostKeyRejection, HostKeyVerifier, SftpFs, ShellOptions, SshError, SshTarget,
+};
 
 const OUTPUT_QUEUE: usize = 256;
 
@@ -410,6 +413,15 @@ impl SshConnection {
     /// The returned terminal keeps `self` alive; the connection stays open while any of its
     /// terminals is open.
     pub async fn open_shell(self: &Arc<Self>, size: TermSize) -> Result<OpenedTerminal, SshError> {
+        self.open_shell_with(size, ShellOptions::default()).await
+    }
+
+    /// Opens an interactive shell with per-channel environment, encoding and startup options.
+    pub async fn open_shell_with(
+        self: &Arc<Self>,
+        size: TermSize,
+        options: ShellOptions,
+    ) -> Result<OpenedTerminal, SshError> {
         let channel = self
             .handle
             .channel_open_session()
@@ -427,12 +439,24 @@ impl SshConnection {
             )
             .await
             .map_err(channel_error)?;
+        for var in &options.env {
+            if let Err(error) = channel.set_env(false, &var.name, &var.value).await {
+                tracing::debug!(%error, name = %var.name, "SSH environment request failed");
+            }
+        }
         channel.request_shell(false).await.map_err(channel_error)?;
         let (mut reader, writer) = channel.split();
         let (tx, rx) = mpsc::channel(OUTPUT_QUEUE);
         let cancel = CancellationToken::new();
         let reader_cancel = cancel.clone();
+        let codec = TerminalCodec::new(&options.encoding);
+        let mut decoder = codec.decoder();
+        let mut extended_decoder = codec.decoder();
+        let script = build_init_script(&options);
+        let ready = script.as_ref().map(|_| Arc::new(Notify::new()));
+        let mut first_data = ready.clone();
         tokio::spawn(async move {
+            let _cancel_on_exit = reader_cancel.clone().drop_guard();
             let mut status = ExitStatus::default();
             loop {
                 let message = tokio::select! {
@@ -441,39 +465,82 @@ impl SshConnection {
                     message = reader.wait() => message,
                 };
                 let Some(message) = message else { break };
-                match message {
-                    ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
-                        let output = TerminalOutput::Data(Bytes::copy_from_slice(&data));
-                        let sent = tokio::select! {
-                            biased;
-                            () = reader_cancel.cancelled() => break,
-                            result = tx.send(output) => result,
-                        };
-                        if sent.is_err() {
-                            return;
+                let output = match message {
+                    ChannelMsg::Data { data } => {
+                        if let Some(ready) = first_data.take() {
+                            ready.notify_one();
                         }
+                        decoder.decode(data)
                     }
+                    ChannelMsg::ExtendedData { data, .. } => extended_decoder.decode(data),
                     ChannelMsg::ExitStatus { exit_status } => {
-                        status.code = i32::try_from(exit_status).ok()
+                        status.code = i32::try_from(exit_status).ok();
+                        continue;
                     }
                     ChannelMsg::ExitSignal { signal_name, .. } => {
-                        status.signal = Some(format!("{signal_name:?}"))
+                        status.signal = Some(format!("{signal_name:?}"));
+                        continue;
                     }
                     ChannelMsg::Close => break,
-                    _ => {}
+                    _ => continue,
+                };
+                if output.is_empty() {
+                    continue;
+                }
+                let sent = tokio::select! {
+                    biased;
+                    () = reader_cancel.cancelled() => break,
+                    result = tx.send(TerminalOutput::Data(output)) => result,
+                };
+                if sent.is_err() {
+                    return;
                 }
             }
+            let closed_locally = reader_cancel.is_cancelled();
+            reader_cancel.cancel();
             drop(reader);
+            if !closed_locally {
+                for output in [decoder.finish(), extended_decoder.finish()] {
+                    if !output.is_empty() && tx.send(TerminalOutput::Data(output)).await.is_err() {
+                        return;
+                    }
+                }
+            }
             let _receiver_may_be_gone = tx.send(TerminalOutput::Exit(status)).await;
         });
+        let encoder = Arc::new(AsyncMutex::new(codec.encoder()));
+        let terminal = Arc::new(SshTerminal {
+            writer,
+            encoder: encoder.clone(),
+            closed: AtomicBool::new(false),
+            cancel: cancel.clone(),
+            _lease: self.lease(),
+        });
+        if let (Some(ready), Some(mut script)) = (ready, script) {
+            script.push('\n');
+            // Reserve the first write so user input follows initialization.
+            let mut encoder = encoder.lock_owned().await;
+            let terminal = Arc::downgrade(&terminal);
+            tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return,
+                    () = ready.notified() => {},
+                    () = tokio::time::sleep(Duration::from_millis(600)) => {},
+                }
+                if let Some(terminal) = terminal.upgrade()
+                    && terminal
+                        .write_encoded(&mut encoder, script.as_bytes())
+                        .await
+                        .is_err()
+                {
+                    tracing::debug!("SSH shell closed during initialization");
+                }
+            });
+        }
         let address = self.target.address();
         Ok(OpenedTerminal {
-            session: Arc::new(SshTerminal {
-                writer,
-                closed: AtomicBool::new(false),
-                cancel,
-                _lease: self.lease(),
-            }),
+            session: terminal,
             output: rx,
             info: SessionInfo {
                 kind: SessionKind::Ssh {
@@ -945,9 +1012,35 @@ where
 
 struct SshTerminal {
     writer: ChannelWriteHalf<client::Msg>,
+    encoder: Arc<AsyncMutex<TerminalEncoder>>,
     closed: AtomicBool,
     cancel: CancellationToken,
     _lease: ChannelLease,
+}
+
+impl SshTerminal {
+    async fn write_encoded(
+        &self,
+        encoder: &mut TerminalEncoder,
+        data: &[u8],
+    ) -> Result<(), SessionError> {
+        if self.cancel.is_cancelled() {
+            return Err(SessionError::Closed);
+        }
+        let encoded = encoder.encode(data);
+        if encoded.is_empty() {
+            return Ok(());
+        }
+        let bytes = match encoded {
+            std::borrow::Cow::Borrowed(data) => Bytes::copy_from_slice(data),
+            std::borrow::Cow::Owned(data) => Bytes::from(data),
+        };
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Err(SessionError::Closed),
+            result = self.writer.data_bytes(bytes) => result.map_err(|_| SessionError::Closed),
+        }
+    }
 }
 
 /// Counts an open channel. When the last lease of a connection drops, the connection is
@@ -985,13 +1078,8 @@ impl Drop for ChannelLease {
 #[async_trait]
 impl TerminalSession for SshTerminal {
     async fn write(&self, data: &[u8]) -> Result<(), SessionError> {
-        if self.closed.load(Ordering::SeqCst) {
-            return Err(SessionError::Closed);
-        }
-        self.writer
-            .data_bytes(Bytes::copy_from_slice(data))
-            .await
-            .map_err(|_| SessionError::Closed)
+        let mut encoder = self.encoder.lock().await;
+        self.write_encoded(&mut encoder, data).await
     }
 
     async fn resize(&self, size: TermSize) -> Result<(), SessionError> {

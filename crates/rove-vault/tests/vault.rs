@@ -12,6 +12,7 @@ fn draft(hostname: &str, auth: AuthMethod) -> HostDraft {
         username: "root".into(),
         auth,
         route: HostRoute::Direct,
+        shell: Default::default(),
         tags: Vec::new(),
     }
 }
@@ -25,6 +26,153 @@ fn password(text: &str) -> Secret {
 fn vault() -> (Vault, Arc<MemoryKeyCache>) {
     let cache = Arc::new(MemoryKeyCache::default());
     (Vault::open_in_memory(cache.clone()).unwrap(), cache)
+}
+
+fn shell_config() -> HostShellConfig {
+    HostShellConfig {
+        startup_command: Some(" cd /tmp\npwd ".into()),
+        env: vec![EnvVar {
+            name: " LANG ".into(),
+            value: "ja_JP.SJIS".into(),
+        }],
+        env_shell_export: true,
+        encoding: " Shift_JIS ".into(),
+        tmux: TmuxConfig {
+            enabled: true,
+            session: " work ".into(),
+            window: Some(" logs ".into()),
+        },
+    }
+}
+
+#[test]
+fn migration_from_v10_preserves_hosts_and_adds_nullable_shell() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.db");
+    let cache = Arc::new(MemoryKeyCache::default());
+    let vault = Vault::open(&path, cache.clone()).unwrap();
+    let previous = vault
+        .create_host(draft("old.lan", AuthMethod::Agent))
+        .unwrap();
+    drop(vault);
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("ALTER TABLE hosts DROP COLUMN shell; PRAGMA user_version = 10;")
+        .unwrap();
+    let vault = Vault::open(&path, cache).unwrap();
+    assert_eq!(vault.host(previous.id).unwrap(), previous);
+    let version: i32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 11);
+    let shell: Option<String> = conn
+        .query_row("SELECT shell FROM hosts", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(shell, None);
+}
+
+#[test]
+fn host_crud_stores_nondefault_shell_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.db");
+    let vault = Vault::open(&path, Arc::new(MemoryKeyCache::default())).unwrap();
+    let configured = HostDraft {
+        shell: shell_config(),
+        ..draft("new.lan", AuthMethod::Agent)
+    };
+    let expected = configured.shell.clone().validate().unwrap();
+    let host = vault.create_host(configured).unwrap();
+    assert_eq!(host.shell, expected);
+    assert_eq!(vault.host(host.id).unwrap(), host);
+    assert_eq!(vault.list_hosts().unwrap(), std::slice::from_ref(&host));
+
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let stored = || {
+        conn.query_row("SELECT shell FROM hosts", [], |row| {
+            row.get::<_, Option<String>>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        serde_json::from_str::<HostShellConfig>(&stored().unwrap()).unwrap(),
+        expected
+    );
+    let update = HostDraft {
+        shell: HostShellConfig {
+            encoding: "GB18030".into(),
+            ..Default::default()
+        },
+        ..draft("new.lan", AuthMethod::Agent)
+    };
+    assert_eq!(
+        vault.update_host(host.id, update).unwrap().shell.encoding,
+        "gb18030"
+    );
+    assert!(!vault.host(host.id).unwrap().shell.is_default());
+
+    let default = draft("new.lan", AuthMethod::Agent);
+    assert!(
+        serde_json::to_value(&default)
+            .unwrap()
+            .get("shell")
+            .is_none()
+    );
+    let updated = vault.update_host(host.id, default).unwrap();
+    assert_eq!(stored(), None);
+    let body = serde_json::to_value(&updated).unwrap();
+    assert!(body.get("shell").is_none());
+    assert_eq!(serde_json::from_value::<Host>(body).unwrap(), updated);
+    vault.delete_host(host.id).unwrap();
+    assert!(vault.list_hosts().unwrap().is_empty());
+}
+
+#[test]
+fn sync_shell_round_trips_and_defaults_for_v030_records() {
+    let (source, _) = vault();
+    let (target, _) = vault();
+    assert_eq!(source.unlock(), LockState::Unlocked);
+    assert_eq!(target.unlock(), LockState::Unlocked);
+    let host = source
+        .create_host(HostDraft {
+            shell: shell_config(),
+            ..draft("old.lan", AuthMethod::Agent)
+        })
+        .unwrap();
+    let record = source
+        .sync_records()
+        .unwrap()
+        .into_iter()
+        .find(|record| record.kind == "host")
+        .unwrap();
+    assert_eq!(
+        record.body["shell"],
+        serde_json::to_value(&host.shell).unwrap()
+    );
+    target.apply_sync(&as_changes(vec![record])).unwrap();
+    assert_eq!(target.host(host.id).unwrap().shell, host.shell);
+
+    let mut legacy = SyncChange {
+        kind: "host".into(),
+        id: host.id.to_string(),
+        body: Some(serde_json::json!({
+            "name": "old.lan", "group": null, "hostname": "old.lan", "port": 22,
+            "username": "root", "auth": { "method": "agent" }, "route": { "kind": "direct" },
+            "tags": [], "os": null, "created_at": host.created_at,
+        })),
+    };
+    target.apply_sync(&[legacy.clone()]).unwrap();
+    assert!(target.host(host.id).unwrap().shell.is_default());
+    let roundtrip = target
+        .sync_records()
+        .unwrap()
+        .into_iter()
+        .find(|record| record.kind == "host")
+        .unwrap();
+    assert_eq!(Some(roundtrip.body), legacy.body);
+
+    legacy.body.as_mut().unwrap()["shell"] = serde_json::json!({ "encoding": "invalid" });
+    assert!(target.apply_sync(&[legacy]).is_err());
+    assert!(target.host(host.id).unwrap().shell.is_default());
 }
 
 #[test]

@@ -12,6 +12,7 @@
 - `Vault::rewrap_master_key` 供宿主切换 `KeyCache` 的保护策略。回调只处理策略，Vault 用同一把主密钥保留已有凭据。调用约定见 [主密钥重封装](../../docs/subsystems/vault.md#主密钥重封装)。
 - vault 中已有凭据、但 `KeyCache` 中的密钥缺失或不匹配时，状态为 `KeyLost`；只能通过 `reset_secrets()` 丢弃全部凭据后重新解锁，主机和 known_hosts 保留。
 - 删除主机时级联删除它的凭据；修改主机的认证方式类别时删除原有凭据。
+- `HostDraft::validate` 校验交互式 Shell 配置。本地保存和同步应用均使用这套校验，缺少 `shell` 的记录使用默认值。字段限制见 [主机 Shell 配置](../../docs/subsystems/vault.md#主机-shell-配置)。
 - 主机的跳板机必须是另一台已存在的主机，跳板链无环且不超过 `MAX_JUMP_DEPTH`；删除跳板机后依赖它的主机改为直连。
 - 端口转发规则随主机级联删除；`ForwardDraft::validate` 拒绝不是 IP 地址或 `localhost` 的本地监听地址。
 - 密钥库：名称与公钥锁定时可读，私钥加密保存；被主机使用的密钥不能删除；重置凭据后保留条目、丢弃私钥。

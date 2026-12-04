@@ -268,7 +268,7 @@ impl State {
     ///
     /// Like [`routes`][State::routes], the final element of the tuple is the full per-route
     /// metric including the interface metric (if present).
-    #[expect(dead_code)]
+    #[allow(dead_code)]
     pub fn up_routes(&self) -> impl Iterator<Item = (InterfaceId, ts_netmon::Route, usize)> {
         self.routes()
             .filter(|(iid, ..)| self.interfaces.get(iid).is_some_and(|iface| iface.up))
@@ -280,7 +280,7 @@ impl State {
     /// metric (if there is one).
     ///
     /// Includes routes on down interfaces.
-    #[expect(dead_code)]
+    #[allow(dead_code)]
     pub fn routes(&self) -> impl Iterator<Item = (InterfaceId, ts_netmon::Route, usize)> {
         self.routes
             .iter()

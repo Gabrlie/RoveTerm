@@ -116,6 +116,59 @@ async fn password_login_runs_shell_after_trusting_unknown_key() {
     assert_eq!(prompts.load(Ordering::SeqCst), 1);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn saved_shell_initializes_exports_and_transcodes_pty_io() {
+    let harness = Harness::new(DevConfig::demo()).await;
+    let (_answer, _) = harness.auto_answer(HostKeyAnswer::Trust);
+    let connection = harness
+        .connector
+        .shared(&harness.target(), &password("demo"))
+        .await
+        .unwrap();
+    let config = rove_vault::HostShellConfig {
+        startup_command: Some("printf '\\122OVE:%s\\n' \"$ROVE_SHELL_TEST\"".into()),
+        env: vec![rove_vault::EnvVar {
+            name: "ROVE_SHELL_TEST".into(),
+            value: "日本".into(),
+        }],
+        env_shell_export: true,
+        encoding: "shift_jis".into(),
+        ..Default::default()
+    }
+    .validate()
+    .unwrap();
+    let mut opened = connection
+        .open_shell_with(TermSize::new(90, 20).unwrap(), ShellOptions::from(&config))
+        .await
+        .unwrap();
+
+    // These writes follow the initialization line and divide a UTF-8 character.
+    opened
+        .session
+        .write(b"printf '\\122OVE:%s\\n' '\xe8")
+        .await
+        .unwrap();
+    opened.session.write(b"\xaa\x9e'; exit 7\n").await.unwrap();
+    let (output, code) = timeout(Duration::from_secs(10), async {
+        let mut output = Vec::new();
+        while let Some(chunk) = opened.output.recv().await {
+            match chunk {
+                TerminalOutput::Data(data) => output.extend_from_slice(&data),
+                TerminalOutput::Exit(status) => return (output, status.code),
+            }
+        }
+        (output, None)
+    })
+    .await
+    .unwrap();
+    let output = String::from_utf8(output).unwrap();
+    let init = output.find("ROVE:日本").expect(&output);
+    let typed = output.find("ROVE:語").expect(&output);
+    assert!(init < typed, "{output}");
+    assert_eq!(code, Some(7));
+}
+
 #[tokio::test]
 async fn public_key_login() {
     let client_key = devsshd::generate_key();

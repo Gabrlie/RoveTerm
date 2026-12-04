@@ -9,6 +9,7 @@ SSH Provider：认证、host key 校验，打开 PTY shell channel，`FileSystem
 - `SshConnector::connect` 依次完成：TCP 连接（受 `connect_timeout_secs` 限制）→ host key 校验 → 认证。host key 等待用户确认的时间不计入连接超时。
 - host key 由 `HostKeyVerifier` 决定是否接受。默认的 `VaultVerifier`：已记录且一致的密钥直接通过；已记录但不一致的密钥直接拒绝，不询问用户；未知密钥发出 `HostKeyPrompt` Live 事件等待用户回答，用户选择信任后写入 vault。
 - `SshConnector::open_terminal` 复用同一 `user@host:port`（主机名不区分大小写）的连接，每个终端是一个独立的 channel；并发打开同一目标时只建立一条连接。复用时忽略传入的 `AuthSpec`。
+- `SshConnection::open_shell_with` 接受每个 channel 的 `ShellOptions`。已保存主机从校验过的配置构建选项，`open_shell` 使用 UTF-8 和默认登录流程。初始化时序见 [PTY shell](../../docs/subsystems/ssh.md#pty-shell)。
 - 连接上最后一个终端关闭后，连接再空闲 `idle_disconnect_secs` 秒才断开；期间有新终端打开则取消断开。
 - 复用的连接打开 channel 失败时，丢弃这条连接并重连一次。调用方可以用 `evict` 主动丢弃一条坏掉的共享连接。
 - `live` 从不等待正在进行的连接（此时返回 `None`）；`open_live` 只在已有存活连接时打开 channel，不需要凭据；没有存活连接时返回 `None`。应用在解析凭据之前先调用它，因此在已连接的主机上分屏不会再次索取密码。

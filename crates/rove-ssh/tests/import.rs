@@ -16,6 +16,7 @@ fn imports_hosts_and_skips_existing() {
             username: "me".into(),
             auth: AuthMethod::Agent,
             route: rove_vault::HostRoute::Direct,
+            shell: Default::default(),
             tags: Vec::new(),
         })
         .unwrap();

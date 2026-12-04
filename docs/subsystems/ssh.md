@@ -42,7 +42,9 @@
 
 ## PTY shell
 
-`open_shell` 请求 `xterm-256color` PTY 和 shell，然后把 channel 拆成读写两半：读半部分由一个任务转发 `Data` / `ExtendedData`，并在 channel 关闭时交付 `Exit`，其中包含退出码或信号；写半部分实现 `TerminalSession` 的 `write`、`resize`（window-change）和 `close`。
+`open_shell_with` 请求 `xterm-256color` PTY，在请求登录 shell 前发送 SSH 环境变量请求，是否接受由服务端决定。终端输入和输出使用 UTF-8，按主机选定的编码流式转换 SSH 字节，保留跨数据块的多字节序列。channel 关闭时交付含退出码或信号的 `Exit`。
+
+收到首个普通输出数据块或等待 600 毫秒后，SSH 发送一行 POSIX shell 初始化命令。启用 `env_shell_export` 时显式导出变量。启用 tmux 时直接进入指定会话及可选窗口，创建目标时在新 pane 中导出变量并运行启动命令，附加已有目标时直接进入。远端缺少 tmux 时会打印提示，在登录 shell 中应用导出和启动命令。
 
 ## 连接池
 

@@ -301,6 +301,7 @@ pub fn import_ssh_config(
             username,
             auth,
             route: HostRoute::Direct,
+            shell: Default::default(),
             tags: vec!["ssh-config".into()],
         };
         let host = vault.create_host(draft.clone())?;

@@ -12,12 +12,12 @@ use crate::crypto::FieldCipher;
 use crate::model::now_millis;
 use crate::{
     AuthMethod, DevicePrefs, ForwardDraft, ForwardId, ForwardRule, Host, HostDraft, HostId,
-    HostKey, HostOs, HostRoute, Interaction, KeyCache, KeyCacheError, KnownHostStatus, MasterKey,
-    Preferences, Secret, VaultError,
+    HostKey, HostOs, HostRoute, HostShellConfig, Interaction, KeyCache, KeyCacheError,
+    KnownHostStatus, MasterKey, Preferences, Secret, VaultError,
 };
 
 /// Version of the on-disk schema, stored in `PRAGMA user_version`. Only ever increases.
-pub const SCHEMA_VERSION: i32 = 10;
+pub const SCHEMA_VERSION: i32 = 11;
 
 /// Longest chain of jump hosts a route may form.
 pub const MAX_JUMP_DEPTH: usize = 4;
@@ -341,7 +341,7 @@ impl Vault {
     pub fn list_hosts(&self) -> Result<Vec<Host>, VaultError> {
         let conn = self.conn.lock();
         let mut statement = conn.prepare(
-            "SELECT id, name, group_name, hostname, port, username, auth, tags, created_at, updated_at, route, last_connected_at, os
+            "SELECT id, name, group_name, hostname, port, username, auth, tags, created_at, updated_at, route, last_connected_at, os, shell
              FROM hosts ORDER BY group_name IS NOT NULL, group_name, name COLLATE NOCASE",
         )?;
         let rows = statement.query_map([], row_to_host)?;
@@ -353,7 +353,7 @@ impl Vault {
     pub fn host(&self, id: HostId) -> Result<Host, VaultError> {
         let conn = self.conn.lock();
         conn.query_row(
-            "SELECT id, name, group_name, hostname, port, username, auth, tags, created_at, updated_at, route, last_connected_at, os
+            "SELECT id, name, group_name, hostname, port, username, auth, tags, created_at, updated_at, route, last_connected_at, os, shell
              FROM hosts WHERE id = ?1",
             params![id.to_string()],
             row_to_host,
@@ -378,6 +378,7 @@ impl Vault {
             username: draft.username,
             auth: draft.auth,
             route: draft.route,
+            shell: draft.shell,
             tags: draft.tags,
             created_at: now,
             updated_at: now,
@@ -385,8 +386,8 @@ impl Vault {
             os: None,
         };
         self.conn.lock().execute(
-            "INSERT INTO hosts (id, name, group_name, hostname, port, username, auth, tags, created_at, updated_at, route)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO hosts (id, name, group_name, hostname, port, username, auth, tags, created_at, updated_at, route, shell)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 host.id.to_string(),
                 host.name,
@@ -398,7 +399,8 @@ impl Vault {
                 serde_json::to_string(&host.tags)?,
                 host.created_at,
                 host.updated_at,
-                serde_json::to_string(&host.route)?
+                serde_json::to_string(&host.route)?,
+                host.shell.storage_json()?
             ],
         )?;
         Ok(host)
@@ -417,7 +419,7 @@ impl Vault {
             let tx = conn.unchecked_transaction()?;
             tx.execute(
                 "UPDATE hosts SET name = ?2, group_name = ?3, hostname = ?4, port = ?5, username = ?6,
-                 auth = ?7, tags = ?8, updated_at = ?9, route = ?10 WHERE id = ?1",
+                 auth = ?7, tags = ?8, updated_at = ?9, route = ?10, shell = ?11 WHERE id = ?1",
                 params![
                     id.to_string(),
                     draft.name,
@@ -428,7 +430,8 @@ impl Vault {
                     serde_json::to_string(&draft.auth)?,
                     serde_json::to_string(&draft.tags)?,
                     now,
-                    serde_json::to_string(&draft.route)?
+                    serde_json::to_string(&draft.route)?,
+                    draft.shell.storage_json()?
                 ],
             )?;
             if std::mem::discriminant(&previous.auth) != std::mem::discriminant(&draft.auth) {
@@ -870,6 +873,11 @@ fn row_to_host(row: &rusqlite::Row<'_>) -> rusqlite::Result<HostRow> {
             auth: serde_json::from_str(&auth)?,
             route: serde_json::from_str(&route)?,
             tags: serde_json::from_str(&tags)?,
+            shell: row
+                .get::<_, Option<String>>(13)?
+                .map(|json| serde_json::from_str::<HostShellConfig>(&json)?.validate())
+                .transpose()?
+                .unwrap_or_default(),
             created_at: row.get(8)?,
             updated_at: row.get(9)?,
             last_connected_at: row.get(11)?,
@@ -1043,6 +1051,14 @@ fn migrate(conn: &Connection) -> Result<(), VaultError> {
              COMMIT;",
         )?;
     }
+    if version < 11 {
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE hosts ADD COLUMN shell TEXT;
+             PRAGMA user_version = 11;
+             COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -1109,6 +1125,7 @@ mod tests {
                 username: "test".into(),
                 auth: AuthMethod::Password,
                 route: HostRoute::Direct,
+                shell: Default::default(),
                 tags: Vec::new(),
             })
             .unwrap();

@@ -1459,7 +1459,7 @@ mod tests {
         };
         assert!(editor.clone().validate().is_ok());
         let mut too_long = editor.clone();
-        too_long.program.insert_str(prefix.len(), "e");
+        too_long.program.insert(prefix.len(), 'e');
         assert!(too_long.validate().is_err());
         let mut too_long = editor.clone();
         too_long.args[0].push('a');

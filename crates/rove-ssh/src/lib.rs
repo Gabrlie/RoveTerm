@@ -14,6 +14,7 @@ mod pool;
 mod progress;
 mod proxy;
 mod sftp;
+mod shell_options;
 mod socks;
 mod sshconfig;
 
@@ -42,6 +43,7 @@ pub use os::probe as probe_os;
 pub use progress::{AuthKind, ConnectStep, Progress};
 pub use rove_session::{CpuTimes, Disk, NetInterface, ServerStats};
 pub use sftp::SftpFs;
+pub use shell_options::ShellOptions;
 pub use sshconfig::{
     ImportReport, QuickTarget, SshConfigHost, import_ssh_config, parse_quick_connect,
     parse_ssh_config,
@@ -531,6 +533,7 @@ mod tests {
             username: "u".into(),
             auth,
             route: rove_vault::HostRoute::Direct,
+            shell: Default::default(),
             tags: Vec::new(),
             created_at: 0,
             updated_at: 0,

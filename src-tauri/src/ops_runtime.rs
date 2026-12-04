@@ -1685,6 +1685,7 @@ mod tests {
                 username: "test".into(),
                 auth: AuthMethod::Agent,
                 route: HostRoute::Direct,
+                shell: Default::default(),
                 tags: vec![],
             })
             .unwrap();
