@@ -220,9 +220,9 @@ jobs:
           fi
 
           # Build universal first so both arch release binaries are compiled once and reused for arch DMGs.
-          pnpm tauri build --ci --target universal-apple-darwin "${EXTRA_ARGS[@]}"
-          pnpm tauri build --ci --target aarch64-apple-darwin --bundles dmg "${EXTRA_ARGS[@]}"
-          pnpm tauri build --ci --target x86_64-apple-darwin --bundles dmg "${EXTRA_ARGS[@]}"
+          pnpm tauri build --ci --target universal-apple-darwin ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+          pnpm tauri build --ci --target aarch64-apple-darwin --bundles dmg ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+          pnpm tauri build --ci --target x86_64-apple-darwin --bundles dmg ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 
       - name: Stage macOS artifacts
         env:
@@ -376,9 +376,10 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build Linux AppImage, deb, and rpm
+      - name: Build Linux packages
         env:
           TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.preflight.outputs.version }}
           NO_STRIP: 'true'
           APPIMAGE_EXTRACT_AND_RUN: '1'
           REQUIRE_SIGNING: ${{ needs.preflight.outputs.require_signing }}
@@ -391,11 +392,17 @@ jobs:
             printf '{"bundle":{"createUpdaterArtifacts":false}}\n' > "$RUNNER_TEMP/unsigned.conf.json"
             EXTRA_ARGS=(--config "$RUNNER_TEMP/unsigned.conf.json")
           fi
-          pnpm tauri build --ci --target "$TARGET" --bundles appimage,deb,rpm "${EXTRA_ARGS[@]}"
+          # RPM versions forbid '-' in SemVer pre-release identifiers; ship AppImage + deb for betas and all 3 for stable.
+          BUNDLES="appimage,deb,rpm"
+          if [[ "$VERSION" == *-* ]]; then
+            BUNDLES="appimage,deb"
+          fi
+          pnpm tauri build --ci --target "$TARGET" --bundles "$BUNDLES" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 
       - name: Stage Linux artifacts
         env:
           TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.preflight.outputs.version }}
           REQUIRE_SIGNING: ${{ needs.preflight.outputs.require_signing }}
         run: |
           set -euo pipefail
@@ -405,12 +412,16 @@ jobs:
 
           cp "$BUNDLE_DIR"/appimage/*.AppImage "$DEST/"
           cp "$BUNDLE_DIR"/deb/*.deb "$DEST/"
-          cp "$BUNDLE_DIR"/rpm/*.rpm "$DEST/"
+          if [[ "$VERSION" != *-* ]]; then
+            cp "$BUNDLE_DIR"/rpm/*.rpm "$DEST/"
+          fi
 
           if [ "$REQUIRE_SIGNING" = "true" ]; then
             cp "$BUNDLE_DIR"/appimage/*.AppImage.sig "$DEST/"
             cp "$BUNDLE_DIR"/deb/*.deb.sig "$DEST/" || true
-            cp "$BUNDLE_DIR"/rpm/*.rpm.sig "$DEST/" || true
+            if [[ "$VERSION" != *-* ]]; then
+              cp "$BUNDLE_DIR"/rpm/*.rpm.sig "$DEST/" || true
+            fi
           fi
           find staging -type f | sort
 
@@ -430,7 +441,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'

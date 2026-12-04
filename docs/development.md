@@ -41,7 +41,7 @@
 仓库提供两个工作流，均运行在公共仓库免费的标准 GitHub-hosted Runner 上：
 
 - **`.github/workflows/ci.yml`**：在 `main`、`release/**` 推送及 PR 时执行快速静态检查（文档检查、`svelte-check`、前端构建、工作流脚本测试与 `cargo clippy --workspace --lib --bins`），不运行耗时测试套件。
-- **`.github/workflows/release.yml`**：监听 `v*` 标签推送及手动 `workflow_dispatch`，并行构建 macOS（Universal / ARM64 / x64）、Windows（x64 / ARM64 NSIS）、Linux（x64 / ARM64 AppImage / deb / rpm）与 Android（ARM64 签名 APK），最终调用 `scripts/release.mjs prepare --publish --upsert --draft` 汇总生成 `latest.json`、`latest-android.json`、`SHA256SUMS.txt` 与双语 `RELEASE_NOTES.md`，默认创建为 GitHub Draft 草稿供人工验收后公开。
+- **`.github/workflows/release.yml`**：监听 `v*` 标签推送及手动 `workflow_dispatch`，并行构建 macOS（Universal / ARM64 / x64）、Windows（x64 / ARM64 NSIS）、Linux（x64 / ARM64 AppImage / deb，稳定版同时含 rpm）与 Android（ARM64 签名 APK），最终调用 `scripts/release.mjs prepare --publish --upsert --draft` 汇总生成 `latest.json`、`latest-android.json`、`SHA256SUMS.txt` 与双语 `RELEASE_NOTES.md`，默认创建为 GitHub Draft 草稿供人工验收后公开。
 
 云端签名构建需在仓库 Secrets 中配置：
 
@@ -51,7 +51,7 @@
 标准发版步骤：
 
 1. 在合规分支（如 `release/v0.3.1-beta.1` 或 `main`）运行 `pnpm release:bump:beta --patch`（或 `pnpm release:bump:stable`）同步更新 `Cargo.toml`、`package.json` 及 `Cargo.lock`，并在 [CHANGELOG.md](../CHANGELOG.md) 补充中英双语更新日志后提交。
-2. 创建带注解标签并推送：`git tag -a v0.3.1-beta.1 -m "RoveTerm v0.3.1-beta.1" && git push origin <branch> v0.3.1-beta.1`。
+2. 先推送分支，再单独推送带注解标签（避免同一 `git push` 合并推送分支与新标签导致跳过标签触发器）：`git push origin <branch> && git tag -a v0.3.1-beta.1 -m "RoveTerm v0.3.1-beta.1" && git push origin v0.3.1-beta.1`。
 3. 等待 `Release` 工作流全部绿色完成后，在 GitHub Releases 核对 Draft 草稿资产与说明，确认无误再公开（或运行 `gh release edit v0.3.1-beta.1 --draft=false`）。
 
 #### 本地手动构建与发布（离线兜底）
