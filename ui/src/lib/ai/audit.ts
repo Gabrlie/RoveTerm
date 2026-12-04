@@ -202,7 +202,7 @@ export function auditLine(entry: AiRecord): AuditLine | null {
       const reviewer = str(payload.reviewer);
       const confidence = typeof payload.confidence === 'number' ? Math.round(payload.confidence * 100) : undefined;
       const percent = confidence == null ? '' : ` ${confidence}%`;
-      return { kind, text: subject(payload.operation), note: `${reviewer}${percent}`, detail: '', tone: payload.allowed === true ? 'muted' : 'warning', reviewer, confidence };
+      return { kind, text: subject(payload.operation), note: `${reviewer}${percent}`, detail: str(payload.reason), tone: payload.allowed === true ? 'muted' : 'warning', reviewer, confidence };
     }
     case 'compacted':
       return { kind, text: '', note: '', detail: str(payload.summary), tone: 'muted' };

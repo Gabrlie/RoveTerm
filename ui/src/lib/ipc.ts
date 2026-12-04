@@ -1385,9 +1385,9 @@ export type AiAnswer = 'allow_once' | 'allow_session' | 'deny';
 
 /** Why the auto mode's judge did not let an operation run, so the user is asked. */
 export type ReviewNote =
-  | { kind: 'declined'; reviewer: string; confidence: number }
+  | { kind: 'declined'; reviewer: string; confidence?: number | null; low_confidence?: boolean; reason?: string | null }
   | { kind: 'no_judge' }
-  | { kind: 'failed'; reviewer: string }
+  | { kind: 'failed'; reviewer: string; reason?: string | null }
   | { kind: 'opaque' }
   | { kind: 'dangerous' };
 
@@ -1396,7 +1396,7 @@ export type AiEvent =
   | { event: 'approval'; request_id: number; operation: AiOperation; assessment: Assessment; rememberable: boolean; agent_tool: boolean; review: ReviewNote | null }
   | { event: 'approved'; request_id: number; answer: AiAnswer | null }
   /** A reviewer looked at an operation; `allowed` when it runs on the reviewer's word. */
-  | { event: 'reviewed'; operation: AiOperation; reviewer: string; allowed: boolean; confidence: number }
+  | { event: 'reviewed'; operation: AiOperation; reviewer: string; allowed: boolean; confidence?: number | null; reason?: string | null }
   | { event: 'executed'; operation: AiOperation; assessment: Assessment; approved: boolean; outcome: AiOutcome };
 
 /** The agents of this device: the built-in assistant with each provider, then ACP agents. */

@@ -523,12 +523,21 @@ impl Auditor {
                 reviewer,
                 allowed,
                 confidence,
+                reason,
             } => {
                 self.flush();
-                self.write(
-                    KIND_REVIEWED,
-                    json!({ "operation": operation, "reviewer": reviewer, "allowed": allowed, "confidence": confidence }),
-                );
+                let mut payload = json!({
+                    "operation": operation,
+                    "reviewer": reviewer,
+                    "allowed": allowed,
+                });
+                if let Some(confidence) = confidence {
+                    payload["confidence"] = json!(confidence);
+                }
+                if let Some(reason) = reason {
+                    payload["reason"] = json!(reason);
+                }
+                self.write(KIND_REVIEWED, payload);
             }
             AiEvent::Executed {
                 operation,

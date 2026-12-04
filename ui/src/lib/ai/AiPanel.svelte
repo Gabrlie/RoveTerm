@@ -452,10 +452,20 @@
   /** Why the auto mode's judge left this to the user. */
   function reviewText(note: ReviewNote): string {
     switch (note.kind) {
-      case 'declined':
-        return t('ai.why.declined', { reviewer: t(`ai.reviewer.${note.reviewer}` as MessageKey), percent: Math.round(note.confidence * 100) });
-      case 'failed':
-        return t('ai.why.failed', { reviewer: t(`ai.reviewer.${note.reviewer}` as MessageKey) });
+      case 'declined': {
+        const reviewer = t(`ai.reviewer.${note.reviewer}` as MessageKey);
+        const detail = note.reason?.trim();
+        if (detail) return t('ai.why.declinedReason', { reviewer, reason: detail });
+        if (note.low_confidence && typeof note.confidence === 'number') {
+          return t('ai.why.declined', { reviewer, percent: Math.round(note.confidence * 100) });
+        }
+        return t('ai.why.declinedPlain', { reviewer });
+      }
+      case 'failed': {
+        const reviewer = t(`ai.reviewer.${note.reviewer}` as MessageKey);
+        const detail = note.reason?.trim();
+        return detail ? t('ai.why.failedReason', { reviewer, reason: detail }) : t('ai.why.failed', { reviewer });
+      }
       case 'no_judge':
         return t('ai.why.noJudge');
       case 'opaque':
@@ -1331,7 +1341,7 @@
     padding-left: var(--space-3);
   }
   .op-output {
-    margin: 0 0 0 var(--space-5);
+    margin: var(--space-1) 0 0;
     padding: var(--space-2);
     max-height: 260px;
     overflow: auto;

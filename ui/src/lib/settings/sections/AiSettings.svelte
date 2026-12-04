@@ -330,11 +330,11 @@
         <div class="control"><Select label={t('ai.reviewModel')} value={rules.review_model ? `${rules.review_model.provider}\n${rules.review_model.model}` : ''} options={JUDGE_MODELS} onchange={(value) => void updatePrefs((draft) => { const [provider = '', model = ''] = value.split('\n'); draft.ai.review_model = { provider, model }; })} /></div>
       </div>
     {/if}
-    <div class="form-row">
-      <span class="form-label">{t('ai.reviewConfidence')}<small>{t('ai.reviewConfidenceHint')}</small></span>
-      <div class="control"><Select label={t('ai.reviewConfidence')} value={String(rules.review_confidence)} options={[...new Set([...CONFIDENCES, rules.review_confidence])].sort((a, b) => a - b).map((n) => ({ value: String(n), label: `${n}%` }))} onchange={(value) => void updatePrefs((draft) => (draft.ai.review_confidence = Number(value)))} /></div>
-    </div>
     {#if rules.reviewer === 'jev'}
+      <div class="form-row">
+        <span class="form-label">{t('ai.reviewConfidence')}<small>{t('ai.reviewConfidenceHint')}</small></span>
+        <div class="control"><Select label={t('ai.reviewConfidence')} value={String(rules.review_confidence)} options={[...new Set([...CONFIDENCES, rules.review_confidence])].sort((a, b) => a - b).map((n) => ({ value: String(n), label: `${n}%` }))} onchange={(value) => void updatePrefs((draft) => (draft.ai.review_confidence = Number(value)))} /></div>
+      </div>
       <div class="form-row stacked">
         <AiKeyField bind:this={jevField} bind:value={jevKey} label={t('ai.jevKey')}
           hint={t(ai.agents?.jev_key ? 'ai.keyStored' : 'ai.jevKeyHint')}

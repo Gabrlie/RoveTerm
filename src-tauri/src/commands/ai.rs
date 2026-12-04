@@ -2148,6 +2148,7 @@ pub(crate) async fn start_ops_worker(
         ..SessionSettings::default()
     };
     let session = Arc::new(AiSession::new(host.clone(), settings, sink));
+    session.set_parent_delegated(true);
     if !spec.can_modify {
         session.restrict_read_only();
     }
@@ -2695,6 +2696,9 @@ pub async fn ai_prompt(
         drop(turn);
         outcome?
     } else {
+        if entry.builtin.is_none() {
+            entry.backend.session().record_user_instruction(&text);
+        }
         entry.auditor.prompt(&text);
         let result = entry.backend.prompt(&text).await;
         audit_turn_end(&entry.auditor, &result);

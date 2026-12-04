@@ -45,12 +45,16 @@ test('Lead tool audit rows keep their title and status with input in the detail'
   assert.equal(at('ai/tool_call', { title: 'start_tasks', input: { title: 'Check disk space' } })?.toolSubject, 'Check disk space');
 });
 
-test('review rows keep the reviewer and rounded confidence for localization', () => {
+test('review rows keep the reviewer, optional confidence, and decline reason', () => {
   const line = at('ai/reviewed', { reviewer: 'model', confidence: 0.946, allowed: true });
   assert.equal(line?.reviewer, 'model');
   assert.equal(line?.confidence, 95);
   assert.equal(line?.note, 'model 95%');
   assert.equal(at('ai/reviewed', { reviewer: 'jev' })?.confidence, undefined);
+  const denied = at('ai/reviewed', { reviewer: 'model', allowed: false, reason: 'Needs explicit permission.' });
+  assert.equal(denied?.confidence, undefined);
+  assert.equal(denied?.note, 'model');
+  assert.equal(denied?.detail, 'Needs explicit permission.');
 });
 
 test('message rows preview one clean line and keep the full Markdown', () => {

@@ -28,7 +28,9 @@ impl Reviewer for Agreeable {
         let dangerous = request.reasons.iter().any(|r| r == "risk: dangerous");
         Ok(Verdict {
             allow: !dangerous,
-            confidence: self.confidence,
+            confidence: Some(self.confidence),
+            risk: None,
+            reason: None,
         })
     }
 }
@@ -155,12 +157,14 @@ async fn jev_is_asked_a_choice_and_its_confidence_is_kept() {
     let reviewer = rove_ai::review::JevReviewer::new(&url, "jk").unwrap();
     let request = ReviewRequest {
         host: "web".into(),
+        mode: "auto".into(),
         operation: "run the shell command: systemctl restart nginx".into(),
         reasons: vec!["unknown_program: systemctl".into()],
+        history: Vec::new(),
     };
     let verdict = reviewer.review(&request).await.unwrap();
     assert!(verdict.allow);
-    assert!((verdict.confidence - 0.91).abs() < 1e-9);
+    assert!((verdict.confidence.unwrap() - 0.91).abs() < 1e-9);
     let (auth, body) = server.await.unwrap();
     assert_eq!(auth, "Bearer jk");
     assert_eq!(body["model"], "jev-latest");
@@ -272,7 +276,9 @@ async fn approvals_say_why_the_judge_did_not_decide() {
         notes_of(Mode::Auto, Some(0.5), write(path.clone())).await,
         [Some(ReviewNote::Declined {
             reviewer: "test".into(),
-            confidence: 0.5
+            confidence: Some(0.5),
+            low_confidence: true,
+            reason: None,
         })]
     );
     assert_eq!(
@@ -286,7 +292,9 @@ async fn approvals_say_why_the_judge_did_not_decide() {
         .await,
         [Some(ReviewNote::Declined {
             reviewer: "test".into(),
-            confidence: 0.9
+            confidence: Some(0.9),
+            low_confidence: false,
+            reason: None,
         })]
     );
     // The review mode leaves every change to the user: nothing to explain.
@@ -294,4 +302,143 @@ async fn approvals_say_why_the_judge_did_not_decide() {
         notes_of(Mode::AskByRisk, Some(0.9), write(path)).await,
         [None]
     );
+}
+
+#[tokio::test]
+async fn model_reviewer_forwards_trusted_context_and_surfaces_denial_reason_without_fake_confidence() {
+    use rove_ai::llm::{Client, Endpoint, Format};
+    use rove_ai::review::ModelReviewer;
+    use rove_ai::session::ReviewNote;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let replies = [
+            r#"{"risk":"low","decision":"allow"}"#,
+            r#"{"risk":"medium","decision":"deny","reason":"Needs explicit permission to restart nginx."}"#,
+            "ask",
+        ];
+        let mut bodies = Vec::new();
+        for reply_text in replies {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut reader = BufReader::new(read);
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let line = line.trim_end().to_owned();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0u8; length];
+            reader.read_exact(&mut body).await.unwrap();
+            bodies.push(serde_json::from_slice::<serde_json::Value>(&body).unwrap());
+            let sse = format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                serde_json::json!({
+                    "choices": [{
+                        "delta": { "content": reply_text },
+                        "finish_reason": "stop"
+                    }]
+                })
+            );
+            write
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse}",
+                        sse.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+        bodies
+    });
+
+    let client = Client::new(
+        Endpoint {
+            format: Format::Chat,
+            base_url,
+            model: "test-model".into(),
+            max_tokens: None,
+            effort: None,
+        },
+        "k",
+        std::time::Duration::from_secs(5),
+    )
+    .unwrap();
+    let (events, mut received) = mpsc::unbounded_channel::<AiEvent>();
+    let session = Arc::new(AiSession::new(
+        Arc::new(LocalHost),
+        SessionSettings {
+            mode: Mode::Auto,
+            ..SessionSettings::default()
+        },
+        Arc::new(move |event| {
+            let _ = events.send(event);
+        }),
+    ));
+    session.set_reviewer(Some((Arc::new(ModelReviewer::new(client)), 0.85)));
+    session.record_user_instruction("Inspect aria2 config without printing secrets");
+
+    // 1. Read-only redacting inline script is allowed with no fake confidence score.
+    let output = session
+        .run_command("python3 - <<'PY'\nprint('redacted')\nPY", None, None)
+        .await
+        .unwrap();
+    assert_eq!(output.exit_code, Some(0));
+
+    let notes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = notes.clone();
+    let denier = Arc::downgrade(&session);
+    let responder = tokio::spawn(async move {
+        while let Some(event) = received.recv().await {
+            if let (AiEvent::Approval { request_id, review, .. }, Some(session)) =
+                (&event, denier.upgrade())
+            {
+                kept.lock().unwrap().push(review.clone());
+                session.answer(*request_id, Answer::Deny).await;
+            }
+        }
+    });
+
+    // 2. Denied call carries the reviewer's real reason and `confidence: None`, `low_confidence: false`.
+    assert!(session.run_command("systemctl restart nginx", None, None).await.is_err());
+    // 3. Out-of-protocol plain "ask" fails closed as ReviewNote::Failed (never fake 100%).
+    assert!(session.run_command("systemctl reload nginx", None, None).await.is_err());
+
+    drop(session);
+    let _ = responder.await;
+    let recorded = Arc::try_unwrap(notes).unwrap().into_inner().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(
+        recorded[0],
+        Some(ReviewNote::Declined {
+            reviewer: "model".into(),
+            confidence: None,
+            low_confidence: false,
+            reason: Some("Needs explicit permission to restart nginx.".into()),
+        })
+    );
+    assert!(matches!(
+        recorded[1],
+        Some(ReviewNote::Failed { ref reviewer, reason: Some(_) }) if reviewer == "model"
+    ));
+
+    let bodies = server.await.unwrap();
+    let first_user = bodies[0]["messages"][1]["content"].as_str().unwrap();
+    assert!(first_user.contains("Inspect aria2 config without printing secrets"));
+    assert!(first_user.contains("\"role\": \"user-instruction\""));
+    // Second review includes the first executed command as a `fact` (without stdout).
+    let second_user = bodies[1]["messages"][1]["content"].as_str().unwrap();
+    assert!(second_user.contains("\"kind\": \"tool-call\""));
+    assert!(second_user.contains("\"role\": \"fact\""));
+    assert!(!second_user.contains("stdout"));
 }

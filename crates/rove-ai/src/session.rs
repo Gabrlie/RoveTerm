@@ -21,16 +21,32 @@ use crate::host::{self, CommandOutput, Entry, Host, HostError, Limits, shell_quo
 use crate::policy::{Answer, Decision, Mode, Operation, Policy, ToolKind};
 use crate::risk::{self, Assessment, Rules};
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Why the auto mode's judge did not let an operation run, so the user was asked.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ReviewNote {
     /// The judge would not allow it, or was not sure enough.
-    Declined { reviewer: String, confidence: f64 },
+    Declined {
+        reviewer: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confidence: Option<f64>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        low_confidence: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     /// No judge is set up (no model provider or key).
     NoJudge,
     /// The judge failed or did not answer in time.
-    Failed { reviewer: String },
+    Failed {
+        reviewer: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     /// What runs is not shown in full (a script, a computed command): only the user decides.
     Opaque,
     /// Dangerous operations are always the user's.
@@ -66,7 +82,10 @@ pub enum AiEvent {
         operation: Operation,
         reviewer: String,
         allowed: bool,
-        confidence: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confidence: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// An operation ran, or was refused, on the session's host.
     Executed {
@@ -181,7 +200,16 @@ pub struct AiSession {
     deferred: std::sync::Mutex<Vec<String>>,
     /// A task's immutable upper bound, independent of interactive approval modes and grants.
     read_only_scope: AtomicBool,
+    /// True when this session runs as an in-process sub-agent delegated by the fleet lead.
+    parent_delegated: AtomicBool,
+    /// Trusted session history (prompts, constraints, checkpoints, historical calls — never
+    /// untrusted tool outputs) forwarded to the auto-mode reviewer.
+    review_history: std::sync::Mutex<Vec<crate::review::ReviewContextItem>>,
 }
+
+/// Most retained review history items kept per session; older facts give way first while
+/// preserving constraints and the latest user/parent instruction.
+const MAX_REVIEW_HISTORY: usize = 64;
 
 /// Most tool calls remembered for permission requests; older ones are forgotten all at once.
 const MAX_CALLS: usize = 512;
@@ -310,6 +338,16 @@ fn pick(options: &[PermissionOption], allow: bool) -> PermissionOutcome {
 
 impl AiSession {
     pub fn new(host: Arc<dyn Host>, settings: SessionSettings, sink: EventSink) -> Self {
+        let mut initial_history = Vec::new();
+        if !settings.rules.dangerous.is_empty() {
+            initial_history.push(crate::review::ReviewContextItem::UserMessage {
+                role: crate::review::ReviewSourceRole::Constraint,
+                text: format!(
+                    "User marked commands containing any of these patterns as dangerous and requiring confirmation: {}",
+                    settings.rules.dangerous.join(", ")
+                ),
+            });
+        }
         Self {
             host,
             policy: Mutex::new(Policy::new(settings.mode, settings.rules)),
@@ -328,13 +366,126 @@ impl AiSession {
             reviewer: std::sync::RwLock::new(None),
             deferred: std::sync::Mutex::new(Vec::new()),
             read_only_scope: AtomicBool::new(false),
+            parent_delegated: AtomicBool::new(false),
+            review_history: std::sync::Mutex::new(initial_history),
         }
+    }
+
+    /// Marks this session as an in-process sub-agent delegated by the fleet lead so its task
+    /// prompts carry `direct-parent-instruction` authority rather than `user-instruction`.
+    pub fn set_parent_delegated(&self, delegated: bool) {
+        self.parent_delegated.store(delegated, Ordering::Release);
+    }
+
+    pub fn is_parent_delegated(&self) -> bool {
+        self.parent_delegated.load(Ordering::Acquire)
+    }
+
+    fn push_review_item(&self, item: crate::review::ReviewContextItem) {
+        let Ok(mut history) = self.review_history.lock() else {
+            return;
+        };
+        history.push(item);
+        if history.len() > MAX_REVIEW_HISTORY {
+            // Preserve constraints while trimming the oldest non-constraint entries.
+            if let Some(pos) = history.iter().position(|entry| {
+                !matches!(
+                    entry,
+                    crate::review::ReviewContextItem::UserMessage {
+                        role: crate::review::ReviewSourceRole::Constraint,
+                        ..
+                    }
+                )
+            }) {
+                history.remove(pos);
+            } else {
+                history.remove(0);
+            }
+        }
+    }
+
+    /// Records a human user prompt for the auto-mode reviewer and search context.
+    pub fn record_user_instruction(&self, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.push_review_item(crate::review::ReviewContextItem::UserMessage {
+            role: crate::review::ReviewSourceRole::UserInstruction,
+            text: crate::review::clip_to(trimmed, crate::review::MAX_HISTORY_ITEM),
+        });
+    }
+
+    /// Records a delegating fleet-lead prompt for the auto-mode reviewer.
+    pub fn record_parent_instruction(&self, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.push_review_item(crate::review::ReviewContextItem::UserMessage {
+            role: crate::review::ReviewSourceRole::DirectParentInstruction,
+            text: crate::review::clip_to(trimmed, crate::review::MAX_HISTORY_ITEM),
+        });
+    }
+
+    /// Records a compacted conversation summary (`checkpoint`, never instruction authority).
+    pub fn record_checkpoint(&self, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.push_review_item(crate::review::ReviewContextItem::UserMessage {
+            role: crate::review::ReviewSourceRole::Checkpoint,
+            text: crate::review::clip_to(trimmed, crate::review::MAX_HISTORY_ITEM),
+        });
+    }
+
+    /// Records a narrowing session constraint (`constraint`).
+    pub fn record_constraint(&self, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.push_review_item(crate::review::ReviewContextItem::UserMessage {
+            role: crate::review::ReviewSourceRole::Constraint,
+            text: crate::review::clip_to(trimmed, crate::review::MAX_HISTORY_ITEM),
+        });
+    }
+
+    fn record_operation_fact(&self, operation: &Operation) {
+        self.push_review_item(crate::review::ReviewContextItem::ToolCall {
+            role: crate::review::ReviewSourceRole::Fact,
+            operation: crate::review::clip_to(
+                &crate::review::describe_operation(operation),
+                crate::review::MAX_HISTORY_ITEM,
+            ),
+        });
+    }
+
+    fn review_history_snapshot(&self) -> Vec<crate::review::ReviewContextItem> {
+        self.review_history
+            .lock()
+            .map(|history| history.clone())
+            .unwrap_or_default()
+    }
+
+    /// Most recent human user instruction recorded in this session, if any.
+    pub fn latest_user_instruction(&self) -> Option<String> {
+        self.review_history.lock().ok()?.iter().rev().find_map(|item| match item {
+            crate::review::ReviewContextItem::UserMessage {
+                role: crate::review::ReviewSourceRole::UserInstruction,
+                text,
+            } => Some(text.clone()),
+            _ => None,
+        })
     }
 
     /// Permanently narrows this session to operations assessed as read-only. Changing mode,
     /// remembered grants and reviewers cannot widen the task's authority again.
     pub fn restrict_read_only(&self) {
-        self.read_only_scope.store(true, Ordering::Release);
+        if !self.read_only_scope.swap(true, Ordering::AcqRel) {
+            self.record_constraint("This task is restricted to read-only inspection; do not allow state-changing actions.");
+        }
     }
 
     fn refused_by_scope(&self, operation: &Operation, assessment: &Assessment) -> bool {
@@ -376,12 +527,12 @@ impl AiSession {
         assessment: &Assessment,
         _agent_tool: bool,
     ) -> Result<(), Option<ReviewNote>> {
-        if !matches!(
-            self.policy.lock().await.mode(),
-            Mode::Auto | Mode::Unattended
-        ) {
-            return Err(None);
-        }
+        let mode = self.policy.lock().await.mode();
+        let mode_label = match mode {
+            Mode::Auto => "auto",
+            Mode::Unattended => "unattended",
+            _ => return Err(None),
+        };
         if assessment.risk == risk::Risk::ReadOnly {
             // Asked about although read-only: a rule or grant decides, not the judge.
             return Err(None);
@@ -390,7 +541,13 @@ impl AiSession {
         else {
             return Err(Some(ReviewNote::NoJudge));
         };
-        let request = crate::review::ReviewRequest::new(&self.host.label(), operation, assessment);
+        let request = crate::review::ReviewRequest::with_context(
+            &self.host.label(),
+            mode_label,
+            operation,
+            assessment,
+            self.review_history_snapshot(),
+        );
         let verdict = match tokio::time::timeout(crate::review::TIMEOUT, reviewer.review(&request))
             .await
         {
@@ -399,6 +556,7 @@ impl AiSession {
                 tracing::warn!(reviewer = reviewer.name(), %error, "review failed; asking the user");
                 return Err(Some(ReviewNote::Failed {
                     reviewer: reviewer.name().to_owned(),
+                    reason: Some(crate::review::clip_to(&error, 240)),
                 }));
             }
             Err(_) => {
@@ -408,15 +566,18 @@ impl AiSession {
                 );
                 return Err(Some(ReviewNote::Failed {
                     reviewer: reviewer.name().to_owned(),
+                    reason: Some("timed out".to_owned()),
                 }));
             }
         };
-        let allowed = verdict.allow && verdict.confidence >= threshold;
+        let low_confidence = verdict.allow && verdict.confidence.is_some_and(|c| c < threshold);
+        let allowed = verdict.allow && !low_confidence;
         (self.sink)(AiEvent::Reviewed {
             operation: operation.clone(),
             reviewer: reviewer.name().to_owned(),
             allowed,
             confidence: verdict.confidence,
+            reason: verdict.reason.clone(),
         });
         if allowed {
             Ok(())
@@ -424,6 +585,8 @@ impl AiSession {
             Err(Some(ReviewNote::Declined {
                 reviewer: reviewer.name().to_owned(),
                 confidence: verdict.confidence,
+                low_confidence,
+                reason: verdict.reason,
             }))
         }
     }
@@ -664,11 +827,23 @@ impl AiSession {
         }
         let decision = self.policy.lock().await.decide(operation, assessment);
         let rememberable = match decision {
-            Decision::Allow => return (!self.refused_by_scope(operation, assessment), false),
+            Decision::Allow => {
+                let allowed = !self.refused_by_scope(operation, assessment);
+                if allowed {
+                    self.record_operation_fact(operation);
+                }
+                return (allowed, false);
+            }
             Decision::Ask { rememberable } => rememberable,
         };
         let review = match self.review(operation, assessment, agent_tool).await {
-            Ok(()) => return (!self.refused_by_scope(operation, assessment), false),
+            Ok(()) => {
+                let allowed = !self.refused_by_scope(operation, assessment);
+                if allowed {
+                    self.record_operation_fact(operation);
+                }
+                return (allowed, false);
+            }
             Err(note) => note,
         };
         // Nobody answers: refused, and noted for the user.
@@ -710,6 +885,9 @@ impl AiSession {
             .await
             .answer(operation, assessment, answer);
         let allowed = allowed && !self.refused_by_scope(operation, assessment);
+        if allowed {
+            self.record_operation_fact(operation);
+        }
         (allowed, allowed)
     }
 
@@ -1291,7 +1469,9 @@ mod tests {
             self.requests.send(request.clone()).unwrap();
             Ok(Verdict {
                 allow: self.allow,
-                confidence: if self.allow { 1.0 } else { 0.4 },
+                confidence: if self.allow { Some(1.0) } else { Some(0.4) },
+                risk: None,
+                reason: None,
             })
         }
     }

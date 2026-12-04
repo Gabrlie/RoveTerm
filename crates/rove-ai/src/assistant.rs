@@ -290,6 +290,15 @@ impl Assistant {
                 }
             }
         }
+        for message in &checkpoint.messages {
+            if let Message::User { text } = message {
+                if self.session.is_parent_delegated() {
+                    self.session.record_parent_instruction(text);
+                } else {
+                    self.session.record_user_instruction(text);
+                }
+            }
+        }
         *history = checkpoint.messages;
         self.turns
             .store(checkpoint.turns, std::sync::atomic::Ordering::Relaxed);
@@ -350,6 +359,7 @@ impl Assistant {
             Ok(reply) if !reply.text.trim().is_empty() => {
                 let summary = reply.text.trim().to_owned();
                 fold(history, at, &summary);
+                self.session.record_checkpoint(&summary);
                 self.last_used
                     .store(0, std::sync::atomic::Ordering::Relaxed);
                 self.session.emit(AiEvent::Update {
@@ -387,6 +397,15 @@ impl Assistant {
     pub async fn seed(&self, earlier: Vec<Message>) {
         let mut history = self.history.lock().await;
         if history.is_empty() {
+            for message in &earlier {
+                if let Message::User { text } = message {
+                    if self.session.is_parent_delegated() {
+                        self.session.record_parent_instruction(text);
+                    } else {
+                        self.session.record_user_instruction(text);
+                    }
+                }
+            }
             *history = earlier;
         }
     }
@@ -583,6 +602,11 @@ impl Assistant {
         history.push(Message::User {
             text: text.to_owned(),
         });
+        if self.session.is_parent_delegated() {
+            self.session.record_parent_instruction(text);
+        } else {
+            self.session.record_user_instruction(text);
+        }
         for step in 0..self.max_steps {
             trim(&mut history);
             self.compact_if_full(&mut history).await?;
