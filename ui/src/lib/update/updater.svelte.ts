@@ -38,6 +38,7 @@ class UpdaterStore {
   dialogOpen = $state(false);
   lastCheckedAt = $state<number | null>(null);
   private lastAutoPromptedVersion: string | null = null;
+  private checkSeq = 0;
 
   readonly percent = $derived(downloadPercent(this.downloaded, this.total));
   readonly skipped = $derived(
@@ -73,6 +74,7 @@ class UpdaterStore {
     if (this.phase === 'ready' && !isAndroid) {
       return;
     }
+    this.checkSeq += 1;
     this.phase = 'idle';
     this.info = null;
     this.error = '';
@@ -89,10 +91,12 @@ class UpdaterStore {
       return;
     }
 
+    const seq = ++this.checkSeq;
     this.phase = 'checking';
     this.error = '';
     try {
       const result = await updateCheck();
+      if (seq !== this.checkSeq) return;
       this.info = result;
       this.lastCheckedAt = Date.now();
       if (result.available && result.version) {
@@ -118,6 +122,7 @@ class UpdaterStore {
         }
       }
     } catch (err) {
+      if (seq !== this.checkSeq) return;
       if (silent) {
         this.phase = 'idle';
         console.warn('automatic update check skipped', err);

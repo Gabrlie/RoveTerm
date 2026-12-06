@@ -37,7 +37,7 @@ const RELEASE_REPO: &str = "Gabrlie/RoveTerm";
 const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/Gabrlie/RoveTerm/releases/latest";
 const GITHUB_RELEASES_LIST_URL: &str =
-    "https://api.github.com/repos/Gabrlie/RoveTerm/releases?per_page=15";
+    "https://api.github.com/repos/Gabrlie/RoveTerm/releases?per_page=30";
 #[cfg(target_os = "android")]
 const ANDROID_MANIFEST_URL: &str =
     "https://github.com/Gabrlie/RoveTerm/releases/latest/download/latest-android.json";
@@ -867,11 +867,13 @@ pub async fn update_check(
     let _guard = state.updates.check_lock.lock().await;
     let current_version = app.package_info().version.to_string();
     let current_semver = parse_semver(&current_version)?;
-    let stored_channel = state
-        .vault
-        .device_preferences()
-        .ok()
-        .and_then(|prefs| prefs.updates.channel);
+    let stored_channel = match state.vault.device_preferences() {
+        Ok(prefs) => prefs.updates.channel,
+        Err(error) => {
+            tracing::warn!(%error, "could not read device update channel; falling back to build default");
+            None
+        }
+    };
     let channel = resolve_channel(stored_channel, &current_semver);
 
     #[cfg(target_os = "android")]
@@ -1550,6 +1552,35 @@ mod tests {
                 .unwrap();
         assert_eq!(stable.tag_name, "v0.3.0");
         assert!(!stable.prerelease);
+    }
+
+    #[test]
+    fn beta_channel_from_stable_release_offers_newer_published_prerelease_and_ignores_drafts() {
+        let current = Version::new(0, 3, 0);
+        let platform = UpdatePlatform::Macos;
+
+        let mut draft_beta = sample_release("v0.3.1-beta.2", &["rove.dmg"]);
+        draft_beta.draft = true;
+        draft_beta.prerelease = true;
+        let mut old_beta = sample_release("v0.3.0-beta.4", &["rove.dmg"]);
+        old_beta.prerelease = true;
+        let same_stable = sample_release("v0.3.0", &["rove.dmg"]);
+        let mut releases = [draft_beta, same_stable, old_beta];
+
+        // Draft prereleases are invisible; older prereleases are below 0.3.0.
+        assert!(
+            select_release_candidate(&current, &releases, UpdateChannel::Beta, platform)
+                .unwrap()
+                .is_none()
+        );
+
+        releases[0].draft = false;
+        let candidate =
+            select_release_candidate(&current, &releases, UpdateChannel::Beta, platform)
+                .unwrap()
+                .unwrap();
+        assert_eq!(candidate.tag_name, "v0.3.1-beta.2");
+        assert!(candidate.prerelease);
     }
 
     #[test]

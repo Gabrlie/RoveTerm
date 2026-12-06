@@ -23,10 +23,11 @@
 
   async function selectChannel(next: UpdateChannel): Promise<void> {
     if (channelBusy) return;
-    if (prefs.device.updates.channel === next) return;
+    if (activeChannel === next) return;
     await editDevice((draft) => {
       draft.updates.channel = next;
     });
+    if (prefs.device.updates.channel !== next) return;
     updater.resetForChannelChange();
     void updater.check({ silent: false, interactive: false });
   }
