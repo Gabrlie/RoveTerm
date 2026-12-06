@@ -5,6 +5,26 @@ This file documents notable changes to RoveTerm in both Simplified Chinese and E
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-07
+
+### 中文更新日志
+
+- **实时进程与端口监控面板**：右侧状态面板新增「概览 / 进程 / 端口」分段视图，覆盖远端 SSH 与桌面本机终端并按可见标签页按需轮询；支持实时进程排行、按名称/命令行/PID/占用端口搜索、排序、暂停与刷新、展开查看完整命令行/元信息/关联套接字、受确认弹窗保护的 `SIGTERM` / `SIGKILL` 进程终止，以及按监听/已建立筛选与一键定位对应进程的端口视图。
+- **主机连接级 Shell 启动、编码与 `tmux` 选项，及主机分组修复**：主机编辑器新增「终端与 Shell」设置（随凭据库加密同步），支持登录后启动命令、自定义环境变量、多字符编码流式双向转码（UTF-8 / GB18030 / GBK / Big5 / Shift_JIS / EUC-KR / ISO-8859-1 / Windows-1252）与自动附加/创建 `tmux` 会话；修复桌面主页与移动端主机页已分组主机未归类展示的问题并提供既有分组快捷选择。
+- **自动模式 AI 审阅器重构与 Shell 静态风险修复**：借鉴并适配 DeepSeek Harness（MIT）自动审阅策略、信源权限模型与严格 JSON 风险裁决协议，在审批卡片与审计记录中展示真实拒绝/失败原因并移除非校准模型审阅器的虚假「置信度 100%」提示（置信度阈值仅对 Jev 生效）；修复 `for`/`while`/`until` 循环、Bash 虚拟套接字（`/dev/tcp/*`、`/dev/udp/*`）及 `getfacl`/`lsattr`/`getfattr`/`findmnt`/`mountpoint` 与 `zpool`/`zfs`/`sysctl`/`resolvectl` 只读子命令误报，并修正 AI 工具输出块左缩进对齐。
+- **双模式联网搜索（默认 `auto`，内置 DeepSeek 官方搜索接口）**：支持服务商原生联网搜索（OpenAI Responses `web_search`、Anthropic `web_search_20250305`、OpenAI Chat `web_search_options` 含 400 自动回退）与外部搜索工具 `web_search`（DeepSeek 官方搜索接口、Tavily、Brave、Exa、博查与自建 SearXNG）；默认 `auto` 模式自动优先外部搜索并支持复用已保存的官方 DeepSeek Provider Key，全量记录 `ai/web_search` 审计日志。
+- **运维总管单子代理即时唤醒、补充任务即时续跑与可点击卡片**：任一子代理进入终态后立即唤醒总管决定继续派发、追加补充要求或调用 `wait_for_subtasks` 保持静默等待其余主机；修复向已完成子代理发补充要求（`task_input`）被慢主机阻塞在排队状态的问题，并在总管时间线为补充要求展示带「补充」标识的可点击卡片。
+- **更新通道切换稳健性修复与云端多平台构建流水线**：为更新检查增加请求代次防护，避免切换更新通道时旧通道的在途检查结果覆盖新通道状态，同时跳过重复点击当前通道与保存失败后的误检查并扩大 GitHub Releases 拉取窗口；新增轻量级静态检查 CI 与覆盖 macOS、Windows、Linux 和 Android 的 6 平台自动化签名构建流水线。
+
+### English Changelog
+
+- **Live Process & Port Inspector in Status Panel**: Added **Overview / Processes / Ports** segmented views to `StatusPanel` with lazy visible-tab polling across remote SSH hosts and local desktop terminals, featuring live process ranking, search (including bound ports), sorting, pause/refresh controls, expandable details/sockets, confirmation-guarded `SIGTERM`/`SIGKILL` signals, and a filterable port inspector with jump-to-process navigation.
+- **Per-Host Shell Startup, Encoding & `tmux` Options + Host Grouping Fix**: Added per-host **Terminal & Shell** settings in the host editor (synced via encrypted vault) supporting startup commands, custom environment variables, streaming legacy encoding transcoding (UTF-8 / GB18030 / GBK / Big5 / Shift_JIS / EUC-KR / ISO-8859-1 / Windows-1252), and automatic `tmux` attach/create; fixed grouped hosts on Desktop Home and Mobile Hosts pages and added a quick-select group combobox.
+- **Overhauled Auto-Mode AI Reviewer & Static Shell Risk Fixes**: Adapted DeepSeek Harness's (MIT) auto-review authorization policy, source-role authority model, and strict JSON risk/decision protocol, surfacing real decline/failure reasons while eliminating bogus "100% confidence" prompts on non-calibrated model reviewers (confidence threshold now applies only to Jev); fixed false positives for `for`/`while`/`until` loops, Bash virtual sockets (`/dev/tcp/*`, `/dev/udp/*`), and read-only commands (`getfacl`, `lsattr`, `getfattr`, `findmnt`, `mountpoint`, and read-only `zpool`/`zfs`/`sysctl`/`resolvectl`), and aligned AI tool output blocks flush with command rows.
+- **Dual-Mode Web Search (Default `auto`, Including DeepSeek Official Search API)**: Added unified web search combining provider-native search (OpenAI Responses `web_search`, Anthropic `web_search_20250305`, and OpenAI Chat `web_search_options` with sticky 400 fallback) and external `web_search` tool providers (DeepSeek Official Search API, Tavily, Brave, Exa, Bocha, and self-hosted SearXNG), with `auto` mode reusing a saved official DeepSeek provider key and recording `ai/web_search` journal entries.
+- **Reactive Per-Subtask Fleet Lead Wakeup, Immediate Follow-Up Dispatch & Clickable Cards**: Wakes the Fleet Lead immediately as each individual sub-agent settles so it can dispatch follow-ups/new tasks right away or wait silently via `wait_for_subtasks`, fixed follow-up instructions (`task_input`) getting stuck queued behind slower siblings, and added clickable "Follow-up" dispatch cards to the Lead timeline.
+- **Update Channel-Switch Race Fix & Cloud Multi-Platform Build Pipeline**: Added monotonic check sequencing to prevent stale in-flight update checks from overwriting results after switching channels, guarded no-op and failed channel saves, expanded GitHub Releases pagination to 30, and added lightweight CI plus a 6-platform signed cloud release workflow (macOS, Windows, Linux, Android).
+
 ## [0.3.1-beta.2] - 2026-12-05
 
 ### 中文更新日志
