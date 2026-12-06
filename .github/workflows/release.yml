@@ -12,10 +12,10 @@ on:
         type: string
         default: ''
       draft:
-        description: 'Save release as Draft for manual review before publishing'
+        description: 'Save release as Draft instead of publishing immediately'
         required: false
         type: boolean
-        default: true
+        default: false
       platforms:
         description: 'Platforms to build: all, or comma-separated subset (macos,windows-x64,windows-arm64,linux-x64,linux-arm64,android)'
         required: false
@@ -105,7 +105,7 @@ jobs:
           }
 
           const channel = inferChannel(version);
-          const draft = isDispatch ? String(process.env.INPUT_DRAFT !== 'false') : 'true';
+          const draft = isDispatch ? String(process.env.INPUT_DRAFT === 'true') : 'false';
           const publishRelease = isDispatch ? String(process.env.INPUT_PUBLISH !== 'false') : 'true';
           const requireSigning = isDispatch ? String(process.env.INPUT_REQUIRE_SIGNING !== 'false') : 'true';
 
