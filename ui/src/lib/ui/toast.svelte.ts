@@ -7,6 +7,8 @@ export interface Toast {
   id: number;
   kind: ToastKind;
   message: string;
+  count: number;
+  pulse: number;
 }
 
 /** How long a toast stays, by kind; errors stay longer so they can be read. */
@@ -20,13 +22,16 @@ class ToastStore {
   private timers = new Map<number, number>();
 
   show(message: string, kind: ToastKind = 'info'): void {
-    // The same message again only restarts its timer.
+    // Re-showing an active identical toast restarts its timer, increments the repeat badge, and
+    // triggers a visual pulse so retries never appear silent.
     const same = this.items.find((toast) => toast.message === message && toast.kind === kind);
     if (same) {
-      this.schedule(same);
+      const updated: Toast = { ...same, count: same.count + 1, pulse: same.pulse + 1 };
+      this.items = this.items.map((toast) => (toast.id === same.id ? updated : toast));
+      this.schedule(updated);
       return;
     }
-    const toast = { id: this.next++, kind, message };
+    const toast: Toast = { id: this.next++, kind, message, count: 1, pulse: 0 };
     this.items = [...this.items, toast].slice(-MAX_SHOWN);
     this.schedule(toast);
   }

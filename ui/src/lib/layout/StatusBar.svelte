@@ -6,7 +6,8 @@
   import Icon from '../ui/Icon.svelte';
   import IconButton from '../ui/IconButton.svelte';
   import ContextMenu, { type MenuItem } from '../ui/ContextMenu.svelte';
-  import { t } from '../i18n';
+  import { errorText, t } from '../i18n';
+  import { notify } from '../ui/toast.svelte';
   import type { ActionId } from '../actions';
   import { capabilities } from '../platform';
   import type { IconName } from '../ui/icons';
@@ -82,6 +83,16 @@
     return sync.lastAt ? t('status.syncedAt', { time: clock(new Date(sync.lastAt)) }) : t('status.syncNever');
   });
 
+  async function triggerSync(): Promise<void> {
+    const hadError = !!sync.lastError;
+    try {
+      const ran = await sync.syncNow();
+      if (ran && hadError) notify(t('status.syncRecovered'), 'success');
+    } catch (error) {
+      notify(t('status.syncFailed', { error: errorText(error) }), 'error');
+    }
+  }
+
   onMount(() => {
     let timer = 0;
     const tick = (): void => {
@@ -135,7 +146,7 @@
     {/if}
     {#if sync.status?.ready}
       <span class:failed={!!sync.lastError} class:spinning={sync.running} class="sync">
-        <IconButton icon={sync.lastError ? 'warning' : 'cloudCheck'} small label={syncTitle} onclick={() => void sync.syncNow().catch(() => undefined)} />
+        <IconButton icon={sync.lastError ? 'warning' : 'cloudCheck'} small label={syncTitle} onclick={() => void triggerSync()} />
       </span>
     {/if}
     {#if capabilities.localPty}
