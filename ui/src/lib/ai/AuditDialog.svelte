@@ -1,7 +1,8 @@
 <script lang="ts">
+  import { onMount, tick } from 'svelte';
   import Dialog from '../ui/Dialog.svelte';
   import { errorText, t, type MessageKey } from '../i18n';
-  import { aiAuditDetail, aiRecords, aiSessions, type AiOperation, type AiRecord, type AiSessionSummary } from '../ipc';
+  import { aiAuditDetail, aiRecords, aiSessions, onAiAuditChanged, type AiOperation, type AiRecord, type AiSessionSummary, type AuditChangedEvent } from '../ipc';
   import Icon from '../ui/Icon.svelte';
   import IconButton from '../ui/IconButton.svelte';
   import type { IconName } from '../ui/icons';
@@ -9,7 +10,7 @@
   import { pushBackHandler } from '../ui/backStack';
   import { initialCompactDetail, masterDetailView } from '../ui/masterDetail';
   import { shortHostName } from '../ops/taskview';
-  import { auditLine, filterSessions, formatAuditDetail, formatSessionTime, groupSessionsByDate, type AuditLine, type FormattedAuditDetail } from './audit';
+  import { auditLine, filterSessions, formatAuditDetail, formatSessionTime, groupSessionsByDate, maxRecordSeq, mergeAuditRecords, shouldRefreshSessionList, type AuditLine, type FormattedAuditDetail } from './audit';
   import { isLeadTool, itemsFromRecords, LEAD_TOOL_ICONS, OPERATION_ICONS, outcomeState, rows, subject, toolSubject, type ApprovalItem, type GroupItem } from './chatview';
   import { ai } from './ai.svelte';
   import Markdown from './Markdown.svelte';
@@ -52,6 +53,7 @@
   let view = $state<(typeof views)[number]>('conversation');
   let query = $state('');
   let searchInput = $state<HTMLInputElement>();
+  let contentEl = $state<HTMLDivElement>();
   let sessions = $state<AiSessionSummary[]>([]);
   let selected = $state<string | null>(null);
   let records = $state<AiRecord[]>([]);
@@ -70,7 +72,7 @@
   const layoutMode = $derived(masterDetailView(viewport.compact, compactDetail && !!parent));
   const current = $derived(parent?.children.find((s) => s.id === selected) ?? parent);
   const chatRows = $derived(rows(itemsFromRecords(records, { asSubagent: current?.role === 'subagent' })));
-  const lines = $derived(records.flatMap((row) => {
+  const lines = $derived(records.flatMap((row, index) => {
     const line = auditLine(row);
     if (!line) return [];
     const ref = row.payload.body_ref;
@@ -78,8 +80,120 @@
     const inline = operationKinds.has(line.kind)
       ? displayDetail(line.kind, row.payload)
       : { kind: 'text' as const, text: line.detail };
-    return [{ ts: row.ts, line, reference, inline }];
+    const key = typeof row.seq === 'number' ? `s:${row.seq}` : `i:${index}`;
+    return [{ key, ts: row.ts, line, reference, inline }];
   }));
+
+  let mounted = true;
+  let refreshTimer: number | null = null;
+  let refreshing = false;
+  let pendingList = false;
+  let pendingRecords: 'none' | 'incremental' | 'full' = 'none';
+
+  function scheduleLiveRefresh(): void {
+    if (!mounted || refreshTimer !== null || refreshing) return;
+    refreshTimer = window.setTimeout(() => {
+      refreshTimer = null;
+      void flushLiveRefresh();
+    }, 150);
+  }
+
+  function handleAuditChanged(event: AuditChangedEvent): void {
+    if (!mounted) return;
+    if (shouldRefreshSessionList(event, sessions)) pendingList = true;
+    if (selected) {
+      if (event.session_id === null) {
+        pendingRecords = 'full';
+      } else if (event.session_id === selected && event.kind !== 'ai/deleted') {
+        if (pendingRecords !== 'full') pendingRecords = 'incremental';
+      }
+    }
+    if (pendingList || pendingRecords !== 'none') scheduleLiveRefresh();
+  }
+
+  async function flushLiveRefresh(): Promise<void> {
+    if (refreshing || !mounted) return;
+    refreshing = true;
+    try {
+      while (mounted && (pendingList || pendingRecords !== 'none')) {
+        const doList = pendingList;
+        const recordMode = pendingRecords;
+        pendingList = false;
+        pendingRecords = 'none';
+
+        if (doList) {
+          const activeFilter = filter;
+          try {
+            const found = await aiSessions(activeFilter === 'all' ? null : activeFilter);
+            if (!mounted || filter !== activeFilter) continue;
+            const prevSelected = selected;
+            const prevIndex = prevSelected
+              ? sessions.findIndex((s) => s.id === prevSelected || s.children.some((c) => c.id === prevSelected))
+              : -1;
+            sessions = found;
+            if (prevSelected) {
+              const stillExists = found.some((s) => s.id === prevSelected || s.children.some((c) => c.id === prevSelected));
+              if (!stillExists) {
+                if (!found.length || viewport.compact) {
+                  compactDetail = false;
+                  await load(null);
+                } else {
+                  const fallback = found[Math.min(Math.max(0, prevIndex), found.length - 1)]?.id ?? null;
+                  await load(fallback);
+                }
+                continue;
+              }
+            } else if (found[0] && !viewport.compact) {
+              await load(found[0].id);
+              continue;
+            }
+          } catch {
+            // Preserve the current session list on transient background refresh errors.
+          }
+        }
+
+        if (recordMode !== 'none' && selected && !loading) {
+          const targetId = selected;
+          const revision = loadRevision;
+          const cursor = recordMode === 'incremental' ? maxRecordSeq(records) : null;
+          try {
+            const fetched = cursor !== null ? await aiRecords(targetId, cursor) : await aiRecords(targetId);
+            if (!mounted || revision !== loadRevision || selected !== targetId) continue;
+            const wasAtBottom = contentEl
+              ? contentEl.scrollHeight - contentEl.scrollTop - contentEl.clientHeight < 48
+              : false;
+            const nextRecords = cursor !== null ? mergeAuditRecords(records, fetched) : fetched;
+            if (cursor === null || nextRecords.length !== records.length) {
+              records = nextRecords;
+              if (wasAtBottom) void tick().then(() => contentEl?.scrollTo({ top: contentEl.scrollHeight }));
+            }
+          } catch {
+            // Preserve the current records on transient background refresh errors.
+          }
+        }
+      }
+    } finally {
+      refreshing = false;
+      if (mounted && (pendingList || pendingRecords !== 'none')) scheduleLiveRefresh();
+    }
+  }
+
+  onMount(() => {
+    mounted = true;
+    let unlisten: (() => void) | null = null;
+    void onAiAuditChanged(handleAuditChanged).then((stop) => {
+      if (mounted) unlisten = stop;
+      else stop();
+    }).catch((caught: unknown) => console.warn('AI audit events unavailable', caught));
+    return () => {
+      mounted = false;
+      if (refreshTimer !== null) {
+        clearTimeout(refreshTimer);
+        refreshTimer = null;
+      }
+      unlisten?.();
+    };
+  });
 
   $effect(() => {
     let active = true;
@@ -449,7 +563,7 @@
         {/if}
       {/if}
       {#key selected}
-        <div class="content">
+        <div class="content" bind:this={contentEl}>
           {#if listError || error}<p class="error" role="alert">{listError || error}</p>{/if}
           {#if loading || listLoading}
             <p class="empty" role="status">{t('ai.historyLoading')}</p>
@@ -504,7 +618,7 @@
               {/each}
             </div>
           {:else}
-            {#each lines as { ts, line, reference, inline }}
+            {#each lines as { key, ts, line, reference, inline } (key)}
               {@const leadTool = line.kind === 'tool_call' && isLeadTool(line.text) ? line.text : null}
               {@const note = noteText(line)}
               <div class="line {line.tone}">

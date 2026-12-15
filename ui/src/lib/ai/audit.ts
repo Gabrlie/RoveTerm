@@ -1,5 +1,5 @@
 // Lines of the AI audit view, from journal records (see rove_ai::audit).
-import type { AiRecord, AiSessionSummary } from '../ipc';
+import type { AiRecord, AiSessionSummary, AuditChangedEvent } from '../ipc';
 import { shortHostName } from '../ops/taskview.ts';
 import { formatToolOutput, isLeadTool, safeJson, toolSubject } from './chatview.ts';
 
@@ -215,4 +215,48 @@ export function auditLine(entry: AiRecord): AuditLine | null {
     default:
       return null;
   }
+}
+
+const LIST_REFRESH_KINDS = new Set([
+  'ai/session_started',
+  'ai/renamed',
+  'ai/deleted',
+  'ai/synced',
+  'ai/model_changed',
+  'ai/session_ended',
+]);
+
+/** Whether an audit change event can alter the session list (membership, title, model, or children). */
+export function shouldRefreshSessionList(
+  event: Pick<AuditChangedEvent, 'session_id' | 'parent_id' | 'kind'>,
+  sessions: readonly AiSessionSummary[],
+): boolean {
+  if (event.session_id === null || LIST_REFRESH_KINDS.has(event.kind)) return true;
+  const match = sessions.find((s) => s.id === event.session_id || s.children.some((c) => c.id === event.session_id));
+  if (!match) return true;
+  if (event.kind === 'ai/prompt' && !match.title) return true;
+  return false;
+}
+
+/** Highest monotonic sequence number across `records`, or `null` if any record lacks `seq`. */
+export function maxRecordSeq(records: readonly AiRecord[]): number | null {
+  if (records.length === 0) return 0;
+  let max = -1;
+  for (const entry of records) {
+    if (typeof entry.seq !== 'number') return null;
+    if (entry.seq > max) max = entry.seq;
+  }
+  return max >= 0 ? max : null;
+}
+
+/** Appends `incoming` records to `existing`, deduplicating by `seq` and sorting by `(ts, seq)`. */
+export function mergeAuditRecords(existing: readonly AiRecord[], incoming: readonly AiRecord[]): AiRecord[] {
+  if (incoming.length === 0) return [...existing];
+  const seen = new Set<number>();
+  for (const entry of existing) {
+    if (typeof entry.seq === 'number') seen.add(entry.seq);
+  }
+  const fresh = incoming.filter((entry) => typeof entry.seq !== 'number' || !seen.has(entry.seq));
+  if (fresh.length === 0) return [...existing];
+  return [...existing, ...fresh].sort((a, b) => a.ts - b.ts || (a.seq ?? 0) - (b.seq ?? 0));
 }

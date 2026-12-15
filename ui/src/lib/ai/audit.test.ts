@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { AiSessionSummary } from '../ipc';
-import { auditLine, filterSessions, formatAuditDetail, formatSessionTime, groupSessionsByDate } from './audit.ts';
+import { auditLine, filterSessions, formatAuditDetail, formatSessionTime, groupSessionsByDate, maxRecordSeq, mergeAuditRecords, shouldRefreshSessionList } from './audit.ts';
 
 const at = (kind: string, payload: Record<string, unknown>) => auditLine({ ts: 0, kind, payload });
 
@@ -151,4 +151,32 @@ test('history time uses local 24-hour time and the relevant date fields', () => 
   assert.equal(formatSessionTime(new Date(2026, 0, 2, 0, 5).getTime(), now), '00:05');
   assert.equal(formatSessionTime(new Date(2026, 0, 1, 17, 6).getTime(), now), '01/01 17:06');
   assert.equal(formatSessionTime(new Date(2025, 11, 31, 23, 59).getTime(), now), '2025/12/31');
+});
+
+test('live audit helpers detect list changes and merge incremental records by seq', () => {
+  const titled = session('s1', 10, { title: 'Disk check' });
+  const untitled = session('s2', 20, { title: null });
+  const list = [titled, untitled];
+
+  assert.equal(shouldRefreshSessionList({ session_id: 's1', parent_id: null, kind: 'ai/message' }, list), false);
+  assert.equal(shouldRefreshSessionList({ session_id: 's1', parent_id: null, kind: 'ai/prompt' }, list), false);
+  assert.equal(shouldRefreshSessionList({ session_id: 's2', parent_id: null, kind: 'ai/prompt' }, list), true);
+  assert.equal(shouldRefreshSessionList({ session_id: 's3', parent_id: null, kind: 'ai/message' }, list), true);
+  assert.equal(shouldRefreshSessionList({ session_id: 's1', parent_id: null, kind: 'ai/renamed' }, list), true);
+  assert.equal(shouldRefreshSessionList({ session_id: null, parent_id: null, kind: 'ai/synced' }, list), true);
+
+  const initial = [
+    { seq: 1, ts: 100, kind: 'ai/prompt', payload: { text: 'hi' } },
+    { seq: 3, ts: 200, kind: 'ai/message', payload: { text: 'hello' } },
+  ];
+  assert.equal(maxRecordSeq(initial), 3);
+  assert.equal(maxRecordSeq([]), 0);
+  assert.equal(maxRecordSeq([{ ts: 100, kind: 'ai/prompt', payload: {} }]), null);
+
+  const merged = mergeAuditRecords(initial, [
+    { seq: 3, ts: 200, kind: 'ai/message', payload: { text: 'duplicate' } },
+    { seq: 2, ts: 150, kind: 'ai/command', payload: {} },
+    { seq: 4, ts: 200, kind: 'ai/turn_ended', payload: {} },
+  ]);
+  assert.deepEqual(merged.map((entry) => entry.seq), [1, 2, 3, 4]);
 });

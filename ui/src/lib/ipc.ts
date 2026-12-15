@@ -1293,6 +1293,8 @@ export interface AiStarted {
   config_options: ConfigOption[];
   /** An earlier conversation was continued. */
   resumed: boolean;
+  /** Resolved context window of the active model in tokens, when known. */
+  context_window?: number | null;
 }
 
 /** A setting of a conversation (ACP session config option, or the built-in assistant's model). */
@@ -1365,6 +1367,26 @@ export interface PlanEntry {
   status: string;
 }
 
+/** Token breakdown of a request across system prompt, tool definitions, and conversation messages. */
+export interface ContextBreakdown {
+  system_tokens: number;
+  tools_tokens: number;
+  messages_tokens: number;
+}
+
+/** Cumulative statistics accumulated over a built-in assistant session. */
+export interface SessionStats {
+  turns: number;
+  steps: number;
+  total_input_tokens: number;
+  total_cached_tokens: number;
+  total_output_tokens: number;
+  model_ms: number;
+  tool_ms: number;
+  avg_first_token_ms: number | null;
+  avg_tokens_per_second: number | null;
+}
+
 export type SessionUpdate =
   | { kind: 'message'; text: string; message_id: string | null }
   | { kind: 'thought'; text: string }
@@ -1376,7 +1398,17 @@ export type SessionUpdate =
   | { kind: 'usage'; used: number; size: number }
   | { kind: 'commands'; commands: AgentCommand[] }
   | { kind: 'compacted'; summary: string }
-  | { kind: 'stats'; input_tokens: number | null; cached_tokens: number | null; output_tokens: number | null; first_token_ms: number | null; tokens_per_second: number | null };
+  | {
+      kind: 'stats';
+      input_tokens: number | null;
+      cached_tokens: number | null;
+      output_tokens: number | null;
+      first_token_ms: number | null;
+      tokens_per_second: number | null;
+      generation_ms?: number | null;
+      context_breakdown?: ContextBreakdown | null;
+      session?: SessionStats | null;
+    };
 
 /** A command the agent offers, run by sending `/<name>` as a prompt. */
 export interface AgentCommand {
@@ -1422,7 +1454,9 @@ export type AiEvent =
   | { event: 'approved'; request_id: number; answer: AiAnswer | null }
   /** A reviewer looked at an operation; `allowed` when it runs on the reviewer's word. */
   | { event: 'reviewed'; operation: AiOperation; reviewer: string; allowed: boolean; confidence?: number | null; reason?: string | null }
-  | { event: 'executed'; operation: AiOperation; assessment: Assessment; approved: boolean; outcome: AiOutcome };
+  /** An operation was authorized and is currently executing. */
+  | { event: 'executing'; operation_id: number; operation: AiOperation; assessment: Assessment; approved: boolean }
+  | { event: 'executed'; operation_id?: number; operation: AiOperation; assessment: Assessment; approved: boolean; outcome: AiOutcome };
 
 /** The agents of this device: the built-in assistant with each provider, then ACP agents. */
 export function aiAgents(): Promise<AgentList> {
@@ -1617,6 +1651,17 @@ export function onAiUpdate(handler: (id: string, event: AiEvent) => void): Promi
   return listen<{ id: string; event: AiEvent }>('ai-update', (event) => handler(event.payload.id, event.payload.event));
 }
 
+/** Notification that the persisted AI audit log changed (new record, rename, delete, or sync). */
+export interface AuditChangedEvent {
+  session_id: string | null;
+  parent_id: string | null;
+  kind: string;
+}
+
+export function onAiAuditChanged(handler: (event: AuditChangedEvent) => void): Promise<UnlistenFn> {
+  return listen<AuditChangedEvent>('ai-audit-changed', (event) => handler(event.payload));
+}
+
 /** A past AI session. */
 export type HistoryRole = 'fleet' | 'assistant' | 'subagent' | 'unknown';
 export interface AiSessionSummary {
@@ -1637,6 +1682,7 @@ export interface AiSessionSummary {
 
 /** One audit record of an AI session. */
 export interface AiRecord {
+  seq?: number;
   ts: number;
   kind: string;
   payload: Record<string, unknown>;
@@ -1652,8 +1698,8 @@ export function aiAuditDetail(id: string, reference: string): Promise<Record<str
   return invoke('ai_audit_detail', { id, reference });
 }
 
-export function aiRecords(id: string): Promise<AiRecord[]> {
-  return invoke('ai_records', { id });
+export function aiRecords(id: string, afterSeq?: number | null): Promise<AiRecord[]> {
+  return invoke('ai_records', afterSeq == null ? { id } : { id, afterSeq });
 }
 
 export type UpdateInstallMode = 'in_app' | 'external';
