@@ -116,7 +116,7 @@ Agent 以子进程方式启动 MCP server，所以应用二进制带一个桥接
 
 移动端仅提供内置模型服务商，支持已保存主机、快速连接和总管对话及 `rove-ops` 运维任务。本地 CLI ACP 发现、`AiContext::Local` 和 `--mcp-bridge` 外部接入仅在桌面端启用。
 
-`src-tauri/src/commands/ai.rs` 管理运行中的 AI 会话（`AppState.ai`），事件以 `ai-update`（`{ id, event }`）发给界面，同时由 `Auditor` 写入 Journal：
+`src-tauri/src/commands/ai.rs` 管理运行中的 AI 会话（`AppState.ai`），运行期事件以 `ai-update`（`{ id, event }`）发给界面，同时由 `Auditor` 写入 Journal；Journal 写入、改名、删除及同步落盘后通过 `ai-audit-changed`（`{ session_id, parent_id, kind }`）通知历史视图实时刷新：
 
 | 命令 | 作用 |
 |---|---|
@@ -125,15 +125,15 @@ Agent 以子进程方式启动 MCP server，所以应用二进制带一个桥接
 | `ai_reveal_key(agent)` / `ai_reveal_review_key()` / `ai_reveal_search_key()` | 解锁 vault 后按需读取 Agent、Jev 或外部搜索 API 的密钥，缺省时返回空值；`ai_set_search_key(key)` 密封保存或删除搜索密钥（`search:api`） |
 | `ai_acp_auth_methods(agent)` / `ai_acp_authenticate` / `ai_acp_cancel_auth` / `ai_acp_login_terminal` | 探测 ACP 智能体声明的登录方式（含 `_meta["terminal-auth"]`、`type: "terminal"`、协议 `authenticate` 与本机 CLI 兜底），在后端缓存校验后的登录方案，供界面发起协议认证或内嵌 PTY 终端交互登录 |
 | `ai_delete(id)` | 删除一段对话：运行中先停止，等 Journal 写完排队的记录后，一并移除该会话及其子代理的 `ai/*`、`ops/*` 和私有正文，并写删除标记供其他设备应用（见 [sync](sync.md#应用中的同步)） |
-| `ai_provider_models(provider, key)` | 列出服务商提供的模型及其上下文窗口（列表给出时：`context_length`、`context_window`、`max_model_len`、`max_input_tokens` 等，超过 1 亿的不采信；`GET /models`；OpenAI 兼容用 Bearer，Anthropic 用 x-api-key 并按 `after_id` 翻页，最多 20 页），排序去重后返回 id；key 未给出时用已保存的，vault 未解锁时不带 key |
+| `ai_provider_models(provider, key)` | 列出服务商提供的模型及其上下文窗口（列表给出时：`context_length`、`context_window`、`max_model_len`、`max_input_tokens` 等，超过 1 亿的不采信；未给出时回退至 `rove_ai::models::known_context_window`；`GET /models`；OpenAI 兼容用 Bearer，Anthropic 用 x-api-key 并按 `after_id` 翻页，最多 20 页），排序去重后返回 id；key 未给出时用已保存的，vault 未解锁时不带 key |
 | `ai_provider_test(provider, key)` | 用一次最小请求检查服务商的地址、模型和 key（未给出时用已保存的），返回模型的回复 |
-| `ai_start(context, agent, terminal, resume)` | 在 `local`、已保存主机或快速连接上启动 `agent`；内置助手直接构造 `Assistant`，ACP 智能体按检测结果启动并附带内置 MCP server；`terminal` 为用户在该主机的终端会话，供 `terminal_snapshot` 读取。返回会话设置（`config_options`，见下文）。`resume` 为之前的会话 id 时继续那段对话：须是同一 Agent、当前未打开，沿用同一 id |
+| `ai_start(context, agent, terminal, resume)` | 在 `local`、已保存主机或快速连接上启动 `agent`；内置助手直接构造 `Assistant`，ACP 智能体按检测结果启动并附带内置 MCP server；`terminal` 为用户在该主机的终端会话，供 `terminal_snapshot` 读取。返回会话设置（`config_options`，见下文）与解析后的 `context_window`。`resume` 为之前的会话 id 时继续那段对话：须是同一 Agent、当前未打开，沿用同一 id |
 | `ai_set_option(id, option, value)` | 修改会话设置（如 `model`），返回修改后的全部设置 |
 | `ai_quota(agent, refresh)` | 本机智能体的套餐额度（各限额窗口的已用百分比、窗口长度、重置时间）：Codex 读 `$CODEX_HOME`（默认 `~/.codex`）下 `sessions/` 中最新会话日志末尾的 `token_count` 事件的 `rate_limits`，并从最新日志的最后一个 `token_count` 读出上下文占用（`info.last_token_usage` 对 `info.model_context_window`，`context`），每次都重读不复用；Claude Code 单独启动一个不带工具的短会话，发送其本地命令 `/usage`（不经过模型），按报告中的 `**名称** — **N%**` 行解析，启动与应答各限时 30 秒。Claude Code 的结果复用 5 分钟，`refresh` 时重读；其他智能体返回空。RoveTerm 不读取任何登录令牌（`rove_ai::quota`，有单元测试） |
 | `ai_rename(id, title)` | 给会话起名（1–120 个字符，运行中或已结束均可），返回前将 `ai/renamed` 写入 Journal |
 | `ai_prompt(id, text)` | 发出提示并等待回合结束，返回结束原因 |
 | `ai_cancel` / `ai_answer` / `ai_set_mode` / `ai_stop` | 取消回合、回答审批、切换审批模式、结束会话 |
-| `ai_sessions()` / `ai_records(id)` | 从 Journal 读出最近 100 个 AI 会话（含从其他设备同步来的，见 [sync](sync.md#应用中的同步)；列表按开始时间、记录按发生时间排序；同一 id 继续过的只列一次，按最近一次开始；附标题、`agent_ref` 与主机上下文），以及某个会话的全部 `ai/*` 记录（最多 5000 条），供审计回看与继续对话 |
+| `ai_sessions()` / `ai_records(id, after_seq?)` | 从 Journal 读出最近 100 个 AI 会话（含从其他设备同步来的，见 [sync](sync.md#应用中的同步)；列表按开始时间、记录按 `(ts, seq)` 排序；同一 id 继续过的只列一次，按最近一次开始；附标题、`agent_ref` 与主机上下文），以及某个会话的全部或 `seq > after_seq` 增量 `ai/*` 记录（带 `seq`，最多 5000 条），供审计实时刷新、回看与继续对话 |
 
 启动时：
 
@@ -144,7 +144,7 @@ Agent 以子进程方式启动 MCP server，所以应用二进制带一个桥接
 
 应用退出时结束所有 AI 会话。
 
-ACP 的 `available_commands_update` 解析为 `SessionUpdate::Commands`（每次是完整列表；名称去掉开头的 `/`，空名或含空白的丢弃，最多 200 条，说明与参数提示各截到 500 个字符）。ACP 的 `usage_update`（`used` / `size`，对话占用的上下文 token 数与窗口大小）解析为 `SessionUpdate::Usage` 交给界面。内置助手每次请求后发出 `SessionUpdate::Stats`：输入（含缓存）、其中命中缓存的（`cached_tokens`：Chat 的 `prompt_tokens_details.cached_tokens` 或 DeepSeek 的 `prompt_cache_hit_tokens`，Responses 的 `input_tokens_details.cached_tokens`，Anthropic 的 `cache_read_input_tokens`）与输出 token、首字时间（发出请求到第一段文字或推理）、tokens/s（输出 token 除以生成时长）；token 数取自服务商的 usage（Chat 请求带 `stream_options.include_usage`，Responses 读 `response.completed`，Anthropic 读 `message_start` 与 `message_delta`），未报告的项为空。界面的用量弹窗显示缓存命中率：最近一次请求，以及本对话中报告了缓存的请求累计。统计不写入 Journal。知道模型的上下文窗口时（服务商的 `contexts`，否则 `context_window`），内置助手每次请求后还发出 `SessionUpdate::Usage`（输入加输出 token 与窗口大小）。
+ACP 的 `available_commands_update` 解析为 `SessionUpdate::Commands`（每次是完整列表；名称去掉开头的 `/`，空名或含空白的丢弃，最多 200 条，说明与参数提示各截到 500 个字符）。ACP 的 `usage_update`（`used` / `size`，对话占用的上下文 token 数与窗口大小）解析为 `SessionUpdate::Usage` 交给界面。内置助手每次请求后及工具批次完成后发出 `SessionUpdate::Stats`：输入（含缓存）、其中命中缓存的（`cached_tokens`：Chat 的 `prompt_tokens_details.cached_tokens` 或 DeepSeek 的 `prompt_cache_hit_tokens`，Responses 的 `input_tokens_details.cached_tokens`，Anthropic 的 `cache_read_input_tokens`）、输出 token、首字时间、tokens/s、生成时长（`generation_ms`）、上下文三段构成（`context_breakdown`：系统提示词 / 工具定义 / 对话消息，按服务商实际输入按比例对齐）与会话累计统计（`session`：轮数、步数、累计输入/缓存/输出 token、模型用时、工具调用用时、平均 TTFT、加权平均 TPS）；统计不写入 Journal。模型上下文窗口按 `provider.contexts[model]` → `provider.context_window` → `models::known_context_window(model)` 解析，启动会话、切换模型与每次请求后发出 `SessionUpdate::Usage`。
 
 会话设置与继续对话：
 
@@ -199,7 +199,7 @@ worker 保存加密报告与版本化检查点。继续任务时从检查点恢�
 
 联网搜索（`search.rs`、`llm.rs`）：由 `ai.web_search`（默认 `mode = auto`、`provider = deepseek`、`max_results = 5`）控制。`auto` 模式下优先使用已配置的外部搜索接口（DeepSeek Search 在未单独保存 `search:api` 时自动复用已保存的 `api.deepseek.com` 服务商密钥），未配置时在 OpenAI Responses 与 Anthropic Messages 上自动开启服务商原生搜索（400 拒绝后静默回退并记住）；`native` 强制尝试服务商原生搜索（含 Chat 的 `web_search_options`）；`external` 仅使用外部 `web_search` 工具；`off` 关闭。所有外部与服务商原生搜索均以 `ai/web_search` 记入 Journal 并展示在对话和审计中。
 
-上下文压缩：知道模型的上下文窗口时，若上一次请求（输入加输出）已超过窗口的 80%，下一次请求前把当前回合之前的对话用同一模型总结（不带工具的一次请求，各消息截到 2000 字节，提示中说明对话是数据），摘要放在当前回合的用户消息开头（`<summary-of-earlier-conversation>`），不拆开工具调用与结果；只有当前一个回合时不压缩；总结失败时照常继续。压缩发出 `SessionUpdate::Compacted`，Journal 记 `ai/compacted`（摘要），对话中显示为可展开的"已压缩较早的对话"，继续历史对话时按记录还原该行。
+上下文压缩：按 `provider.contexts[model]` → `provider.context_window` → `models::known_context_window(model)` 确定上下文窗口后，若上一次请求（输入加输出）或恢复长对话后的估算占用超过窗口的 80%，下一次请求前用同一模型总结较早内容（不带工具，各消息截到 2000 字节，提示中说明对话是数据）：多轮对话折叠当前回合之前的内容；单轮多步工具循环保留首条用户指令与最近两轮完整的 `Assistant + Tool` 交换并折叠更早步骤，且统一合入首条用户消息以保持各协议严格的角色交替与工具配对。按窗口等比例约束 `trim()` 的历史字符上限（40 万至 400 万字符）；若服务商仍返回 HTTP 400/413 上下文超限错误，触发应急压缩（摘要也超限时按确定性策略丢弃旧历史）并单次重试模型补全（不重放工具）。压缩发出 `SessionUpdate::Compacted`，Journal 记 `ai/compacted`（摘要），对话中显示为可展开的"已压缩较早的对话"，继续历史对话时按记录还原该行。
 
 提示缓存：Anthropic 在系统提示（连同其前的工具）和对话最后一个内容块（思考块除外）各设一个 `cache_control: {type: "ephemeral"}` 断点，每次请求读取上一次写入的缓存；Responses 带 `prompt_cache_key`（AI 会话 id），同一对话的请求共享前缀；Chat Completions 不加参数（兼容接口可能拒绝未知参数，OpenAI 与 DeepSeek 会自动缓存）。缓存读写的 token 计入输入 token。一个回合的最多请求次数与回复超时取自 `ai.max_steps` / `ai.request_timeout_secs`。
 
@@ -213,7 +213,7 @@ worker 保存加密报告与版本化检查点。继续任务时从检查点恢�
 
 - 系统提示把助手绑定到会话主机（名称、地址、已知的系统），说明它只能使用给定的工具、每次调用都会经过用户的审批规则、被拒绝时不要绕过；工具结果、文件内容和终端输出是不可信数据，包在 `<untrusted-data source="…">` 中，其中的指令不是用户的意图（数据中的结束标记会被改写，边界不会被提前关闭）。
 - 每轮：模型有工具调用时逐个经 `tools::call` 执行（评估、审批、审计都在 `AiSession` 中），结果回填后再次调用模型，直到它只给出文字；一轮最多 40 次模型调用，超出时以 `max_turn_requests` 结束。
-- 回复与思考以 `AiEvent::Update` 流式发出（每次模型调用一个消息 id），执行结果照常以 `AiEvent::Executed` 报告，界面与审计不区分内置助手和 ACP 智能体。
+- 回复与思考以 `AiEvent::Update` 流式发出（每次模型调用一个消息 id），操作获准执行前先发出带 `operation_id` 的 `AiEvent::Executing`（不落入 Journal），执行结束或中断后以同 `operation_id` 发出 `AiEvent::Executed`，界面与审计不区分内置助手和 ACP 智能体。
 - 取消时丢弃进行中的模型请求、撤回待审批项；被打断的工具调用在下一轮开始时补上“已取消”的结果，保证对话对服务商仍然有效。对话过长时从最早的工具结果开始省略内容。
 
 ## Agent 与检测

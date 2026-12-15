@@ -55,6 +55,31 @@ use crate::state::AppState;
 /// Event carrying an AI session's [`AiEvent`]s.
 pub const AI_EVENT: &str = "ai-update";
 pub const AI_TURN_EVENT: &str = "ai-turn";
+pub(crate) const AI_AUDIT_EVENT: &str = "ai-audit-changed";
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct AuditChangedEvent {
+    pub session_id: Option<String>,
+    pub parent_id: Option<String>,
+    pub kind: String,
+}
+
+pub(crate) fn emit_audit_changed(
+    app: &AppHandle,
+    session_id: Option<String>,
+    parent_id: Option<String>,
+    kind: impl Into<String>,
+) {
+    let _ = app.emit(
+        AI_AUDIT_EVENT,
+        AuditChangedEvent {
+            session_id,
+            parent_id,
+            kind: kind.into(),
+        },
+    );
+}
+
 /// An agent the user runs on their own started (`{id, context, agent, host}`) or ended (`{id,
 /// ended: true}`) a conversation on a host.
 #[cfg(desktop)]
@@ -434,10 +459,30 @@ async fn stop(entry: &Entry) {
 }
 
 fn audit_sink(
+    app: AppHandle,
     vault: Arc<rove_vault::Vault>,
-    journal: Arc<dyn rove_journal::JournalStore>,
+    journal: Arc<dyn JournalStore>,
+) -> audit::RecordSink {
+    audit_writer(vault, journal, move |event| {
+        emit_audit_changed(&app, event.session_id, event.parent_id, event.kind);
+    })
+}
+
+fn audit_writer(
+    vault: Arc<rove_vault::Vault>,
+    journal: Arc<dyn JournalStore>,
+    changed: impl Fn(AuditChangedEvent) + Send + Sync + 'static,
 ) -> audit::RecordSink {
     Arc::new(move |mut record| {
+        let event = AuditChangedEvent {
+            session_id: record.session_id.clone(),
+            parent_id: record
+                .payload
+                .get("parent")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            kind: record.kind.clone(),
+        };
         let mut summary = record.payload.clone();
         let result = if audit::tool_summary(&mut summary) {
             let reference = uuid::Uuid::now_v7();
@@ -458,8 +503,9 @@ fn audit_sink(
         } else {
             journal.append(record).map(|_| ())
         };
-        if let Err(error) = result {
-            tracing::error!(%error, "could not persist audit record");
+        match result {
+            Ok(()) => changed(event),
+            Err(error) => tracing::error!(%error, "could not persist audit record"),
         }
     })
 }
@@ -662,6 +708,8 @@ pub struct AgentList {
 
 #[derive(Debug, Serialize)]
 pub struct AiStarted {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
     pub id: String,
     /// The host the session works on.
     pub host: String,
@@ -1601,10 +1649,16 @@ pub async fn ai_provider_models(
     endpoint.model.clear();
     let client = Client::new(endpoint, &key, Duration::from_secs(30))
         .map_err(|error| CommandError::new("ai.model", error.to_string()))?;
-    client
+    let mut models = client
         .list_models()
         .await
-        .map_err(|error| CommandError::new("ai.model", error.to_string()))
+        .map_err(|error| CommandError::new("ai.model", error.to_string()))?;
+    for model in &mut models {
+        model.context = model
+            .context
+            .or_else(|| rove_ai::models::known_context_window(&model.id));
+    }
+    Ok(models)
 }
 
 /// A remote host's connection from the app's pool.
@@ -1826,7 +1880,7 @@ pub async fn ai_start(
             if state.ai.entries.lock().await.contains_key(id) {
                 return Err(CommandError::new("ai.busy", "the conversation is open"));
             }
-            let records = session_records(state.inner(), id.clone()).await?;
+            let records = session_records(state.inner(), id.clone(), None).await?;
             let info = records
                 .iter()
                 .rev()
@@ -1861,7 +1915,7 @@ pub async fn ai_start(
         |(id, ..)| id.clone(),
     );
     let auditor = Arc::new(Auditor::new(
-        audit_sink(state.vault.clone(), state.journal.clone()),
+        audit_sink(app.clone(), state.vault.clone(), state.journal.clone()),
         id.clone(),
         host.label(),
     ));
@@ -1999,7 +2053,9 @@ pub async fn ai_start(
                     .collect();
                 assistant.seed(audit::transcript(&records)).await;
             }
+            assistant.emit_current_usage();
             let started = AiStarted {
+                context_window: assistant.current_context_window(),
                 id: id.clone(),
                 host: host.label(),
                 agent: Some(provider.name.clone()),
@@ -2087,6 +2143,7 @@ pub async fn ai_start(
             };
             let info = running.started().clone();
             let started = AiStarted {
+                context_window: None,
                 id: id.clone(),
                 host: host.label(),
                 agent: info.agent.or(Some(found.name)),
@@ -2195,7 +2252,7 @@ pub(crate) async fn start_external(
     let (host, _meta, _cwd) = host_of(app, state, &context)?;
     let id = format!("ai-{}", uuid::Uuid::now_v7());
     let auditor = Arc::new(Auditor::new(
-        audit_sink(state.vault.clone(), state.journal.clone()),
+        audit_sink(app.clone(), state.vault.clone(), state.journal.clone()),
         id.clone(),
         host.label(),
     ));
@@ -2295,7 +2352,7 @@ pub(crate) async fn start_ops_worker(
     let (host, meta, _cwd) = host_of(app, state, &context)?;
     let id = spec.session;
     let auditor = Arc::new(Auditor::new(
-        audit_sink(state.vault.clone(), state.journal.clone()),
+        audit_sink(app.clone(), state.vault.clone(), state.journal.clone()),
         id.clone(),
         host.label(),
     ));
@@ -2621,7 +2678,7 @@ pub(crate) async fn run_scheduled(
     let id = format!("ai-{}", uuid::Uuid::now_v7());
     let context = AiContext::Fleet;
     let auditor = Arc::new(Auditor::new(
-        audit_sink(state.vault.clone(), state.journal.clone()),
+        audit_sink(app.clone(), state.vault.clone(), state.journal.clone()),
         id.clone(),
         "fleet",
     ));
@@ -3105,6 +3162,7 @@ pub async fn ai_delete(
         .ops
         .forget_conversation(&id)
         .map_err(|e| CommandError::new("ops.store", e.to_string()))?;
+    let deleted_id = id.clone();
     let recorder = state.ai.recorder.clone();
     let journal = state.journal.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -3114,7 +3172,9 @@ pub async fn ai_delete(
     })
     .await
     .map_err(|error| CommandError::new("app.task", error.to_string()))?
-    .map_err(|error| CommandError::new("journal.io", error.to_string()))
+    .map_err(|error| CommandError::new("journal.io", error.to_string()))?;
+    emit_audit_changed(&app, Some(deleted_id), None, "ai/deleted");
+    Ok(())
 }
 
 /// Removes the lead and its known worker sessions in the caller's journal transaction.
@@ -3148,7 +3208,7 @@ fn delete_conversation_tree(
 pub(crate) fn delete_conversation(
     journal: &dyn rove_journal::JournalStore,
     id: &str,
-) -> Result<(), rove_journal::JournalError> {
+) -> Result<bool, rove_journal::JournalError> {
     remove_conversation(journal, id, deleted_conversations(journal)?.contains(id))
 }
 
@@ -3156,8 +3216,8 @@ fn remove_conversation(
     journal: &dyn rove_journal::JournalStore,
     id: &str,
     already_deleted: bool,
-) -> Result<(), rove_journal::JournalError> {
-    journal.delete_session(id, "ai/")?;
+) -> Result<bool, rove_journal::JournalError> {
+    let removed = journal.delete_session(id, "ai/")?;
     if !already_deleted {
         journal.append(rove_journal::NewRecord {
             kind: audit::KIND_DELETED.to_owned(),
@@ -3165,7 +3225,7 @@ fn remove_conversation(
             payload: serde_json::json!({ "session": id }),
         })?;
     }
-    Ok(())
+    Ok(removed > 0 || !already_deleted)
 }
 
 /// Conversations the user deleted (on this device or another).
@@ -3211,6 +3271,7 @@ pub struct AiSessionSummary {
 /// One audit record of an AI session.
 #[derive(Debug, Serialize)]
 pub struct AiRecord {
+    pub seq: i64,
     pub ts: i64,
     pub kind: String,
     pub payload: serde_json::Value,
@@ -3231,20 +3292,35 @@ fn check_session_id(id: &str) -> Result<(), CommandError> {
     Ok(())
 }
 
+fn read_session_records(
+    journal: &dyn JournalStore,
+    id: String,
+    after_seq: Option<i64>,
+) -> Result<Vec<JournalRecord>, CommandError> {
+    let mut records = journal
+        .read(&JournalQuery {
+            session_id: Some(id),
+            after_seq,
+            limit: Some(MAX_RECORDS),
+            ..JournalQuery::default()
+        })
+        .map_err(|error| CommandError::new("journal.read", error.to_string()))?;
+    records.retain(|record| record.kind.starts_with("ai/"));
+    records.sort_by_key(|record| (record.ts, record.seq));
+    Ok(records)
+}
+
 /// The `ai/*` records of session `id`, oldest first (by time: records synced from another
 /// device are appended later but keep their own time).
-async fn session_records(state: &AppState, id: String) -> Result<Vec<JournalRecord>, CommandError> {
+async fn session_records(
+    state: &AppState,
+    id: String,
+    after_seq: Option<i64>,
+) -> Result<Vec<JournalRecord>, CommandError> {
     let journal = state.journal.clone();
     let vault = state.vault.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let mut records = journal
-            .read(&JournalQuery {
-                session_id: Some(id),
-                limit: Some(MAX_RECORDS),
-                ..JournalQuery::default()
-            })
-            .map_err(|error| CommandError::new("journal.read", error.to_string()))?;
-        records.retain(|record| record.kind.starts_with("ai/"));
+        let mut records = read_session_records(journal.as_ref(), id, after_seq)?;
         if vault.lock_state() != rove_vault::LockState::Unlocked
             && records.iter().any(|record| {
                 matches!(
@@ -3263,7 +3339,6 @@ async fn session_records(state: &AppState, id: String) -> Result<Vec<JournalReco
             ))));
         }
         open_private_records(&vault, journal.as_ref(), &mut records);
-        records.sort_by_key(|record| record.ts);
         Ok::<_, CommandError>(records)
     })
     .await
@@ -3490,12 +3565,14 @@ fn history_summaries(
 pub async fn ai_records(
     state: State<'_, AppState>,
     id: String,
+    after_seq: Option<i64>,
 ) -> Result<Vec<AiRecord>, CommandError> {
     check_session_id(&id)?;
-    Ok(session_records(state.inner(), id)
+    Ok(session_records(state.inner(), id, after_seq)
         .await?
         .into_iter()
         .map(|record| AiRecord {
+            seq: record.seq,
             ts: record.ts,
             kind: record.kind,
             payload: record.payload,
@@ -3506,6 +3583,7 @@ pub async fn ai_records(
 /// Names AI session `id` (running or not).
 #[tauri::command]
 pub async fn ai_rename(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     title: String,
@@ -3525,6 +3603,7 @@ pub async fn ai_rename(
         entry.auditor.set_titled();
     }
     persist_rename(state.journal.clone(), &id, &title).await?;
+    emit_audit_changed(&app, Some(id), None, audit::KIND_RENAMED);
     Ok(title)
 }
 
@@ -3612,6 +3691,7 @@ pub async fn ai_select_model(
     info.agent_version = Some(model);
     entry.auditor.model_changed(&info);
     *selected = target;
+    assistant.emit_current_usage();
     Ok(assistant.config_options())
 }
 
@@ -3895,6 +3975,38 @@ mod history_tests {
     use rove_journal::{NewRecord, SqliteJournal};
     use serde_json::json;
 
+    #[test]
+    fn incremental_records_use_sequence_for_filtering_and_break_timestamp_ties() {
+        let journal = SqliteJournal::open_in_memory().unwrap();
+        let insert = |ts, kind: &str| {
+            journal
+                .import(
+                    ts,
+                    NewRecord {
+                        kind: kind.into(),
+                        session_id: Some("ai-test".into()),
+                        payload: json!({}),
+                    },
+                )
+                .unwrap()
+        };
+        let first = insert(30, audit::KIND_STARTED);
+        let second = insert(20, audit::KIND_PROMPT);
+        insert(10, "ops/task");
+        let third = insert(20, audit::KIND_MESSAGE);
+        let late = insert(10, audit::KIND_RENAMED);
+        let sequences = |cursor| {
+            read_session_records(&journal, "ai-test".into(), cursor)
+                .unwrap()
+                .into_iter()
+                .map(|row| row.seq)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sequences(None), [late, second, third, first]);
+        assert_eq!(sequences(Some(second)), [late, third]);
+        assert!(sequences(Some(late)).is_empty());
+    }
+
     fn interrupted_lead() -> rove_ai::assistant::AssistantCheckpoint {
         serde_json::from_value(json!({
             "version":1,"format":"chat","model":"model","turns":1,"last_used":0,
@@ -4080,7 +4192,7 @@ mod history_tests {
             .unwrap(),
         );
         vault.try_unlock();
-        let sink = audit_sink(vault.clone(), journal.clone());
+        let sink = audit_writer(vault.clone(), journal.clone(), |_| {});
         let session = "ai-privacy";
         let body = "unique-local-tool-body".repeat(2000);
         sink(NewRecord {
@@ -4158,7 +4270,7 @@ mod history_tests {
             .unwrap(),
         );
         vault.try_unlock();
-        let sink = audit_sink(vault.clone(), journal.clone());
+        let sink = audit_writer(vault.clone(), journal.clone(), |_| {});
         let session = "ai-wakeup-privacy";
         let auditor = audit::Auditor::new(sink, session, "All hosts");
         auditor.protect_text();
@@ -4204,7 +4316,7 @@ mod history_tests {
         let locked = vault();
         let unlocked = vault();
         assert_eq!(unlocked.try_unlock(), rove_vault::LockState::Unlocked);
-        let sink = audit_sink(unlocked.clone(), journal.clone());
+        let sink = audit_writer(unlocked.clone(), journal.clone(), |_| {});
         let diff = "é".repeat(INLINE_AUDIT_BYTES / 2);
         let input = json!({"host":"tool-input-marker"});
         let reasons = json!([{"detail":"approval-reason-marker"}]);
@@ -4286,7 +4398,7 @@ mod history_tests {
                 .unwrap(),
         );
         assert_eq!(vault.try_unlock(), rove_vault::LockState::Unlocked);
-        let sink = audit_sink(vault.clone(), journal.clone());
+        let sink = audit_writer(vault.clone(), journal.clone(), |_| {});
         let fleet = "ai-fleet";
         let legacy = "ai-legacy";
         let prompt = "private-fleet-prompt-marker";

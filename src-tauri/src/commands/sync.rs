@@ -10,7 +10,7 @@ use rove_sync::{
 };
 use rove_vault::{SyncChange, SyncLocal, Vault};
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{AppHandle, State};
 use zeroize::Zeroizing;
 
 use crate::error::CommandError;
@@ -158,12 +158,13 @@ const MAX_CONVERSATIONS: usize = 100;
 const CONVERSATION_AGE_MS: i64 = 90 * 24 * 60 * 60 * 1000;
 
 /// What a device syncs: the vault's records, and its recent AI conversations from the journal.
-struct SyncStore {
+struct SyncStore<'a> {
+    history_changed: &'a (dyn Fn() + Sync),
     vault: VaultStore,
     conversations: ConversationStore,
 }
 
-impl RecordStore for SyncStore {
+impl RecordStore for SyncStore<'_> {
     fn receipts(
         &self,
         key: &SyncKey,
@@ -211,11 +212,12 @@ impl RecordStore for SyncStore {
         }
         if !conversations.is_empty() {
             let store = &self.conversations;
+            let mut changed = false;
             store
                 .0
                 .transaction(&mut || {
                     let err = |e: SyncError| rove_journal::JournalError::Io(e.to_string());
-                    store.apply(&conversations).map_err(err)?;
+                    changed = store.apply(&conversations).map_err(err)?;
                     let value = imported_versions(
                         key,
                         store.0.sync_receipt(&space)?,
@@ -225,6 +227,9 @@ impl RecordStore for SyncStore {
                     store.0.set_sync_receipt(&space, &value)
                 })
                 .map_err(journal_error)?;
+            if changed {
+                (self.history_changed)();
+            }
         }
         Ok(())
     }
@@ -241,7 +246,10 @@ impl RecordStore for SyncStore {
             .cloned()
             .partition(|change| change.kind == CONVERSATION_KIND);
         self.vault.apply(&others)?;
-        self.conversations.apply(&conversations)
+        if self.conversations.apply(&conversations)? {
+            (self.history_changed)();
+        }
+        Ok(())
     }
 }
 
@@ -368,7 +376,8 @@ impl ConversationStore {
         Ok(records)
     }
 
-    fn apply(&self, changes: &[Change]) -> Result<(), SyncError> {
+    fn apply(&self, changes: &[Change]) -> Result<bool, SyncError> {
+        let mut changed = false;
         let deleted =
             crate::commands::ai::deleted_conversations(self.0.as_ref()).map_err(journal_error)?;
         for change in changes {
@@ -381,7 +390,7 @@ impl ConversationStore {
                 continue;
             }
             if body.get("deleted") == Some(&serde_json::Value::Bool(true)) {
-                crate::commands::ai::delete_conversation(self.0.as_ref(), &change.id)
+                changed |= crate::commands::ai::delete_conversation(self.0.as_ref(), &change.id)
                     .map_err(journal_error)?;
                 continue;
             }
@@ -412,9 +421,10 @@ impl ConversationStore {
                         },
                     )
                     .map_err(journal_error)?;
+                changed = true;
             }
         }
-        Ok(())
+        Ok(changed)
     }
 }
 
@@ -424,7 +434,7 @@ impl RecordStore for ConversationStore {
     }
 
     fn apply(&self, changes: &[Change]) -> Result<(), SyncError> {
-        ConversationStore::apply(self, changes)
+        ConversationStore::apply(self, changes).map(|_| ())
     }
 }
 
@@ -787,6 +797,7 @@ pub async fn sync_probe(state: State<'_, AppState>) -> Result<SyncProbe, Command
 /// one protected by it when there is none (at least 8 characters). Then runs a first round.
 #[tauri::command]
 pub async fn sync_setup(
+    app: AppHandle,
     state: State<'_, AppState>,
     password: String,
 ) -> Result<Report, CommandError> {
@@ -842,6 +853,7 @@ pub async fn sync_setup(
         local.state
     };
     round(
+        &app,
         state.inner(),
         backend.as_ref(),
         &local.target,
@@ -856,6 +868,7 @@ pub async fn sync_setup(
 /// then holds the remote changes already written to the vault). A space that no longer opens
 /// with `key` stops syncing until the password is entered again.
 async fn round(
+    app: &AppHandle,
     state: &AppState,
     backend: &dyn SyncBackend,
     target: &SyncTarget,
@@ -881,6 +894,7 @@ async fn round(
         return Err(cmd_error);
     }
     let store = SyncStore {
+        history_changed: &|| crate::commands::ai::emit_audit_changed(app, None, None, "ai/synced"),
         vault: VaultStore(vault.clone()),
         conversations: ConversationStore(state.journal.clone()),
     };
@@ -926,7 +940,7 @@ pub(crate) async fn after_secrets_reset(state: &AppState) -> Result<(), CommandE
 /// Runs one sync round. Fails with `sync.not_configured` when sync is not set up and with
 /// `sync.needs_password` when this device does not hold the key.
 #[tauri::command]
-pub async fn sync_now(state: State<'_, AppState>) -> Result<Report, CommandError> {
+pub async fn sync_now(app: AppHandle, state: State<'_, AppState>) -> Result<Report, CommandError> {
     state.ensure_unlocked().await?;
     let _guard = state.sync_lock.lock().await;
     let Local {
@@ -944,6 +958,7 @@ pub async fn sync_now(state: State<'_, AppState>) -> Result<Report, CommandError
     })?;
     let backend = target.backend(secret.as_deref().map(String::as_str))?;
     round(
+        &app,
         state.inner(),
         backend.as_ref(),
         &target,
@@ -1130,7 +1145,7 @@ mod tests {
                 "ts": 1, "kind": rove_ai::audit::KIND_STARTED, "payload": payload,
             }] })),
         };
-        store.apply(std::slice::from_ref(&change)).unwrap();
+        assert!(!store.apply(std::slice::from_ref(&change)).unwrap());
         assert!(store.session(id).unwrap().is_empty());
 
         journal
@@ -1141,7 +1156,8 @@ mod tests {
             })
             .unwrap();
         change.body = Some(json!({ "deleted": true }));
-        store.apply(&[change]).unwrap();
+        assert!(store.apply(std::slice::from_ref(&change)).unwrap());
+        assert!(!store.apply(&[change]).unwrap());
         assert!(store.session(id).unwrap().is_empty());
         assert!(
             store
@@ -1292,6 +1308,7 @@ mod tests {
                 SqliteJournal::open(&disk.path().join(format!("{device}-journal.db"))).unwrap(),
             );
             SyncStore {
+                history_changed: &|| {},
                 vault: VaultStore(vault),
                 conversations: ConversationStore(journal),
             }
