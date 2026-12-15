@@ -134,11 +134,23 @@ export type ChatItem =
       /** `undefined` while waiting; `null` when withdrawn. */
       answer: AiAnswer | null | undefined;
       outcome: AiOutcome | null;
+      operationId?: number;
+      startedAt?: number;
       bodyRef?: string;
     }
-  /** An operation that ran (or was refused) without asking; `reviewer` names the reviewer that
-   *  let it run. */
-  | { kind: 'operation'; operation: AiOperation; assessment: Assessment; approved: boolean; outcome: AiOutcome; reviewer?: string; bodyRef?: string }
+  /** An operation that ran (or is running, when `outcome` is `null`) without asking; `reviewer`
+   *  names the reviewer that let it run. */
+  | {
+      kind: 'operation';
+      operation: AiOperation;
+      assessment: Assessment;
+      approved: boolean;
+      outcome: AiOutcome | null;
+      operationId?: number;
+      startedAt?: number;
+      reviewer?: string;
+      bodyRef?: string;
+    }
   | { kind: 'notice'; text: string; code: string | null }
   /** The agent lost its connection to the model service: retrying, given up, or back. */
   | { kind: 'connection'; detail: string; retries: number; state: 'retrying' | 'failed' | 'recovered' }
@@ -170,6 +182,47 @@ export function approvalFor(items: ChatItem[], operation: AiOperation): Approval
   return undefined;
 }
 
+/** The running operation or approved approval item that a completion event resolves. */
+export function pendingOperationFor(
+  items: ChatItem[],
+  operation: AiOperation,
+  operationId?: number,
+): OperationItem | ApprovalItem | undefined {
+  if (operationId !== undefined) {
+    for (let at = items.length - 1; at >= 0; at -= 1) {
+      const item = items[at];
+      if ((item?.kind === 'operation' || item?.kind === 'approval') && item.outcome === null && item.operationId === operationId) {
+        return item;
+      }
+    }
+  }
+  const approval = approvalFor(items, operation);
+  if (approval) return approval;
+  for (let at = items.length - 1; at >= 0; at -= 1) {
+    const item = items[at];
+    if (item?.kind === 'operation' && item.outcome === null && sameOperation(item.operation, operation)) {
+      return item;
+    }
+  }
+  return undefined;
+}
+
+/** The latest still-running operation or approved operation item in `items`. */
+export function activeOperation(items: readonly ChatItem[]): OperationItem | ApprovalItem | undefined {
+  for (let at = items.length - 1; at >= 0; at -= 1) {
+    const item = items[at];
+    if (item?.kind === 'operation' && item.outcome === null) return item;
+    if (
+      item?.kind === 'approval' &&
+      item.outcome === null &&
+      (item.answer === 'allow_once' || item.answer === 'allow_session')
+    ) {
+      return item;
+    }
+  }
+  return undefined;
+}
+
 /** The approval an answer belongs to: the latest one with `requestId` still waiting. A continued
  *  session numbers its requests from 1 again, so older rows with the same number are skipped. */
 export function waitingApproval(items: ChatItem[], requestId: number): ApprovalItem | undefined {
@@ -185,7 +238,7 @@ function quiet(item: ChatItem): item is GroupItem {
   if (item.kind === 'tool') return item.call.status === 'completed' && isReadOnlyLeadTool(item.call);
   if (item.kind !== 'operation' || item.approved || item.reviewer || item.assessment.risk !== 'read_only') return false;
   const outcome = item.outcome;
-  if (outcome.result === 'denied' || outcome.result === 'failed') return false;
+  if (!outcome || outcome.result === 'denied' || outcome.result === 'failed') return false;
   return outcome.result !== 'command' || outcome.output.exit_code === 0;
 }
 

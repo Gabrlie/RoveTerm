@@ -14,7 +14,8 @@
   import { builtinCommands, canPrestart, choiceKey, optionKey, slashItems, slashQuery, splitOptions, type SlashItem } from './composer';
   import { enterKeyHint, shouldSendOnEnter } from './composerTouch';
   import { ai, contextKey, type Chat } from './ai.svelte';
-  import { formatToolOutput, isLeadTool, LEAD_TOOL_ICONS, OPERATION_ICONS, outcomeState, rows, subject, toolSubject, type ApprovalItem } from './chatview';
+  import { activeOperation, formatToolOutput, isLeadTool, LEAD_TOOL_ICONS, OPERATION_ICONS, outcomeState, rows, subject, toolSubject, type ApprovalItem } from './chatview';
+  import { knownContextWindow } from './quota';
   import { hostOf, workspace } from '../workspace/workspace.svelte';
   import { hosts } from '../hosts/hosts.svelte';
   import { terminals } from '../terminal/registry';
@@ -150,7 +151,11 @@
   const waiting = $derived(chat.waiting);
   const provider = $derived(prefs.value.ai.providers.find((entry) => `builtin:${entry.id}` === agentRef));
   const currentModel = $derived(chat.options.find((entry) => entry.id === 'model')?.current ?? chat.selectedModel ?? provider?.model ?? null);
-  const windowSize = $derived(provider && currentModel ? provider.contexts[currentModel] ?? provider.context_window : null);
+  const windowSize = $derived(
+    (provider && currentModel ? provider.contexts[currentModel] ?? provider.context_window : null)
+    ?? chat.contextWindow
+    ?? knownContextWindow(currentModel),
+  );
 
   $effect(() => {
     const target = chat;
@@ -168,10 +173,19 @@
   let cancelling = $state(false);
   let creatingChat = $state(false);
   const showStop = $derived(chat.busy || (hasActiveWork && !draft.trim()));
+  const runningOp = $derived(chat.busy ? activeOperation(chat.items) : undefined);
   const statusText = $derived.by(() => {
     if (waiting > 0) return t('ai.waitingApproval', { n: waiting });
     if (chat.starting) return t('ai.starting');
     if (chat.waking) return t('ai.summarizing');
+    if (runningOp) {
+      const opVerb = verb(runningOp.operation);
+      const raw = subject(runningOp.operation).trim().split('\n', 1)[0]?.trim() ?? '';
+      if (!raw) return t('ai.runningOperationBare', { verb: opVerb });
+      const chars = [...raw];
+      const preview = chars.length > 48 ? `${chars.slice(0, 47).join('')}…` : raw;
+      return t('ai.runningOperation', { verb: opVerb, subject: preview });
+    }
     if (chat.busy) return t('ai.working');
     if (waitingSubagents.length > 0) return t('ai.subagents.waitingSummary', { n: waitingCount(waitingSubagents) });
     if (activeWorkerCount > 0) return t('ai.subagents.runningSummary', { n: activeWorkerCount });
@@ -505,10 +519,33 @@
     }
   }
 
+  function operationDetail(operation: AiOperation): { kind: 'text' | 'diff'; text: string } | null {
+    switch (operation.op) {
+      case 'command':
+        return operation.command ? { kind: 'text', text: operation.command } : null;
+      case 'edit_file':
+      case 'update_notes':
+        return operation.diff ? { kind: 'diff', text: operation.diff } : null;
+      case 'read_file':
+      case 'write_file':
+      case 'list_dir':
+        return operation.path ? { kind: 'text', text: operation.path } : null;
+      case 'web_search':
+        return operation.query ? { kind: 'text', text: operation.query } : null;
+      case 'agent_tool': {
+        const parts = [operation.command, operation.detail, operation.path].filter(Boolean);
+        return parts.length > 0 ? { kind: 'text', text: parts.join('\n') } : null;
+      }
+      default:
+        return null;
+    }
+  }
+
   function stateIcon(state: RowState): IconName {
     if (state === 'done') return 'check';
     if (state === 'failed') return 'warning';
     if (state === 'denied') return 'close';
+    if (state === 'running') return 'refresh';
     return 'more';
   }
 
@@ -558,14 +595,32 @@
 
 {#snippet operationRow(key: string, operation: AiOperation, outcome: AiOutcome | null, state: RowState, reviewer?: string)}
   {@const output = outputOf(outcome)}
-  <button type="button" class="op {state}" aria-expanded={!!expanded[key]} disabled={!output} onclick={() => toggle(key)}>
+  {@const detail = operationDetail(operation)}
+  {@const showDetail = detail !== null && (state === 'running' || detail.kind === 'diff' || (operation.op === 'command' && (operation.command.length > 60 || operation.command.includes('\n'))))}
+  {@const expandable = !!output || showDetail || (state === 'running' && !!detail)}
+  <button type="button" class="op {state}" aria-expanded={!!expanded[key]} disabled={!expandable} onclick={() => toggle(key)}>
     <span class="op-icon"><Icon name={OPERATION_ICONS[operation.op]} size={13} /></span>
     <span class="op-verb" title={verb(operation)}>{verb(operation)}</span>
     {#if subject(operation)}<code class="op-subject" title={subject(operation)}>{subject(operation)}</code>{/if}
     {#if reviewer}<span class="reviewed" title={t('ai.reviewedBy', { reviewer: t(`ai.reviewer.${reviewer}` as MessageKey) })}>{t('ai.reviewed')}</span>{/if}
     <span class="op-state" title={t(`ai.state.${state}` as MessageKey)}><Icon name={stateIcon(state)} size={12} /></span>
   </button>
-  {#if expanded[key] && output}<pre class="op-output selectable">{output}</pre>{/if}
+  {#if expanded[key] && expandable}
+    <div class="op-details">
+      {#if detail && showDetail}
+        {#if detail.kind === 'diff'}
+          <pre class="diff op-detail-box selectable">{#each detail.text.split('\n') as line, at (at)}<span class:removed={line.startsWith('- ')} class:added={line.startsWith('+ ')}>{line}{'\n'}</span>{/each}</pre>
+        {:else}
+          <pre class="op-output op-command selectable">{detail.text}</pre>
+        {/if}
+      {/if}
+      {#if output}
+        <pre class="op-output selectable">{output}</pre>
+      {:else if state === 'running'}
+        <p class="op-running-note" role="status">{t('ai.runningOutputPending')}</p>
+      {/if}
+    </div>
+  {/if}
 {/snippet}
 
 {#snippet toolRow(key: string, call: ToolCall)}
@@ -856,7 +911,16 @@
           </span>
         {/if}
         {#key chat}
-          <UsageMeter agent={agentRef} usage={chat.usage} {windowSize} stats={chat.stats} cache={chat.cache} busy={chat.busy} />
+          <UsageMeter
+            agent={agentRef}
+            usage={chat.usage}
+            {windowSize}
+            stats={chat.stats}
+            breakdown={chat.contextBreakdown}
+            sessionStats={chat.sessionStats}
+            cache={chat.cache}
+            busy={chat.busy}
+          />
         {/key}
       </div>
       {#if slashOpen}
@@ -1048,6 +1112,8 @@
     white-space: nowrap;
   }
   .title {
+    flex: 0 1 auto;
+    min-width: 0;
     cursor: text;
     font-weight: 500;
     color: var(--fg-muted);
@@ -1334,8 +1400,37 @@
   .op.denied .op-subject {
     text-decoration: line-through;
   }
+  .op.running {
+    background: color-mix(in srgb, var(--accent) 8%, transparent);
+  }
   .op.running .op-state {
-    animation: pulse 1.2s ease-in-out infinite;
+    color: var(--accent);
+  }
+  .op.running .op-state :global(svg) {
+    animation: op-spin 1.1s linear infinite;
+  }
+  @keyframes op-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+  .op-details {
+    display: grid;
+    gap: 4px;
+    margin-top: var(--space-1);
+  }
+  .op-details .op-output,
+  .op-details .op-detail-box {
+    margin: 0;
+  }
+  .op-command {
+    color: var(--fg);
+  }
+  .op-running-note {
+    margin: 0;
+    padding: 2px var(--space-2);
+    color: var(--fg-muted);
+    font-size: 11px;
   }
   .op.group[aria-expanded='true'] .op-icon :global(svg) {
     transform: rotate(90deg);
@@ -1778,7 +1873,11 @@
     background: var(--fill-hover);
     color: var(--fg);
   }
+  .pick > :global(svg) {
+    flex: none;
+  }
   .pick-name {
+    flex: 1 1 auto;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -1998,14 +2097,25 @@
     border-top: 1px solid var(--separator);
   }
   .agent-pick {
-    max-width: 160px;
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    overflow: hidden;
     color: var(--fg);
     font-size: var(--text-footnote);
     font-weight: 600;
   }
+  .fleet-title {
+    flex: 0 0 auto;
+    max-width: min(140px, 42%);
+    width: auto;
+  }
   .toolbar .picker {
     position: static;
-    flex: 0 1 auto;
+    display: flex;
+    align-items: center;
+    flex: 0 0 auto;
+    max-width: min(140px, 42%);
     min-width: 0;
   }
   .divider {

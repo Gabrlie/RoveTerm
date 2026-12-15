@@ -18,8 +18,11 @@ import {
   onAiReport,
   onAiTurn,
   onAiUpdate,
+  onAiAuditChanged,
   type AiSessionSummary,
   type AiRecord,
+  type ContextBreakdown,
+  type SessionStats,
   type ExternalEvent,
   type SubtaskEvent,
   type SubtaskEndState,
@@ -41,7 +44,7 @@ import {
 } from '../ipc';
 import { errorText, t, type MessageKey } from '../i18n';
 import { addCache, type CacheTotals } from './quota';
-import { approvalFor, connectionProblem, itemsFromRecords, titleOf, waitingApproval, type ChatItem } from './chatview';
+import { approvalFor, connectionProblem, itemsFromRecords, pendingOperationFor, titleOf, waitingApproval, type ChatItem } from './chatview';
 import { ops } from '../ops/ops.svelte';
 import { prefs } from '../settings/prefs.svelte';
 import { canSendPrompt, requestForSend, type PromptRequest } from './requests';
@@ -97,6 +100,12 @@ export class Chat {
   private unlistedSession = false;
   /** How much of the model's context the conversation fills, as the agent last reported it. */
   usage = $state<{ used: number; size: number } | null>(null);
+  /** Resolved context window of the active model in tokens, when known by the backend. */
+  contextWindow = $state<number | null>(null);
+  /** Latest request breakdown across system prompt, tools, and conversation messages. */
+  contextBreakdown = $state<ContextBreakdown | null>(null);
+  /** Cumulative token and timing stats over this conversation. */
+  sessionStats = $state<SessionStats | null>(null);
   /** The built-in assistant's last request. */
   stats = $state<RequestStats | null>(null);
   /** Input and cached tokens of this conversation's requests that reported their cache. */
@@ -254,6 +263,7 @@ export class Chat {
           this.plan = update.entries;
         } else if (update.kind === 'usage') {
           this.usage = { used: update.used, size: update.size };
+          if (update.size > 0) this.contextWindow = update.size;
         } else if (update.kind === 'commands') {
           this.commands = update.commands;
         } else if (update.kind === 'compacted') {
@@ -261,7 +271,16 @@ export class Chat {
         } else if (update.kind === 'stats') {
           const { kind: _kind, ...stats } = update;
           this.stats = stats;
-          this.cache = addCache(this.cache, stats);
+          if (stats.session) {
+            this.sessionStats = stats.session;
+            this.cache = {
+              input: stats.session.total_input_tokens,
+              cached: stats.session.total_cached_tokens,
+            };
+          } else {
+            this.cache = addCache(this.cache, stats);
+          }
+          if (stats.context_breakdown) this.contextBreakdown = stats.context_breakdown;
         } else if (update.kind === 'config_options') {
           this.options = update.options.filter((option) => option.category !== 'mode');
         }
@@ -288,15 +307,43 @@ export class Chat {
       case 'reviewed':
         this.reviewed = event.allowed ? { operation: JSON.stringify(event.operation), reviewer: event.reviewer } : null;
         break;
-      case 'executed':
-      {
-        // The result of an approved operation completes its approval's row.
+      case 'executing': {
         const approval = approvalFor(this.items, event.operation);
-        if (approval) approval.outcome = event.outcome;
+        if (approval) {
+          approval.operationId = event.operation_id;
+          approval.startedAt = Date.now();
+        } else if (event.operation.op !== 'agent_tool') {
+          const reviewer = this.reviewed?.operation === JSON.stringify(event.operation) ? this.reviewed.reviewer : undefined;
+          this.items.push({
+            kind: 'operation',
+            operationId: event.operation_id,
+            operation: event.operation,
+            assessment: event.assessment,
+            approved: event.approved,
+            outcome: null,
+            reviewer,
+            startedAt: Date.now(),
+          });
+          if (reviewer) this.reviewed = null;
+        }
+        break;
+      }
+      case 'executed': {
+        // The result of a running or approved operation completes its existing row.
+        const pending = pendingOperationFor(this.items, event.operation, event.operation_id);
+        if (pending) pending.outcome = event.outcome;
         // The agent's own tools show as tool items; operations here are RoveTerm's.
         else if (event.operation.op !== 'agent_tool') {
           const reviewer = this.reviewed?.operation === JSON.stringify(event.operation) ? this.reviewed.reviewer : undefined;
-          this.items.push({ kind: 'operation', operation: event.operation, assessment: event.assessment, approved: event.approved, outcome: event.outcome, reviewer });
+          this.items.push({
+            kind: 'operation',
+            operationId: event.operation_id,
+            operation: event.operation,
+            assessment: event.assessment,
+            approved: event.approved,
+            outcome: event.outcome,
+            reviewer,
+          });
         }
         this.reviewed = null;
         break;
@@ -370,6 +417,7 @@ export class Chat {
           this.options = [];
           this.commands = [];
           this.usage = null;
+          this.contextWindow = null;
           await this.closeSession();
           if (this.stopping) return;
         }
@@ -403,6 +451,9 @@ export class Chat {
         this.host = started.host;
         this.agentName = started.agent;
         this.options = started.config_options;
+        if (started.context_window != null && started.context_window > 0) {
+          this.contextWindow = started.context_window;
+        }
         ai.byId[started.id] = this;
         if (this.mode !== prefs.value.ai.mode) await aiSetMode(started.id, this.mode);
         for (const [option, value] of Object.entries(this.wanted)) {
@@ -483,8 +534,17 @@ export class Chat {
     this.launching = true;
     try {
       if (this.id) {
-        this.options = await aiSelectModel(this.id, provider, model);
+        const prevUsage = this.usage;
+        const prevWindow = this.contextWindow;
         this.usage = null;
+        this.contextWindow = null;
+        try {
+          this.options = await aiSelectModel(this.id, provider, model);
+        } catch (error) {
+          this.usage = prevUsage;
+          this.contextWindow = prevWindow;
+          throw error;
+        }
       }
       this.agent = `builtin:${provider}`;
       this.selectedModel = model;
@@ -804,6 +864,18 @@ class AiStore {
     onAiTurn((event) => this.byId[event.id]?.handleWakeup(event.active, event.error)).catch((error: unknown) => console.warn('AI turn events unavailable', error));
     onAiExternal((event) => this.external(event)).catch((error: unknown) => console.warn('outside agent events unavailable', error));
     onAiSubtask((event) => this.subtask(event)).catch((error: unknown) => console.warn('sub-agent events unavailable', error));
+    onAiAuditChanged((event) => {
+      if (
+        event.session_id === null ||
+        event.kind === 'ai/session_started' ||
+        event.kind === 'ai/renamed' ||
+        event.kind === 'ai/deleted' ||
+        event.kind === 'ai/synced' ||
+        event.kind === 'ai/model_changed'
+      ) {
+        this.notifySessionsChanged();
+      }
+    }).catch((error: unknown) => console.warn('audit events unavailable', error));
     onAiReport((event) => {
       this.unreadReports += 1;
       for (const listener of this.reportListeners) listener(event);

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { itemsFromRecords, approvalFor, waitingApproval, commandOf, connectionProblem, formatToolOutput, outcomeState, rows, subject, toolSubject, type ChatItem, type LeadToolName, type ToolItem } from './chatview.ts';
+import { activeOperation, itemsFromRecords, approvalFor, pendingOperationFor, waitingApproval, commandOf, connectionProblem, formatToolOutput, outcomeState, rows, subject, toolSubject, type ChatItem, type LeadToolName, type ToolItem } from './chatview.ts';
 
 test('history keeps body references and uses the execution reference on a completed approval', () => {
   const command = { op: 'command', command: 'uptime' };
@@ -160,7 +160,7 @@ test('an earlier conversation is rebuilt from its records', () => {
   ]);
   assert.deepEqual(items.map((item) => item.kind), ['user', 'agent', 'operation', 'approval', 'tool', 'approval', 'notice']);
   const command = items[2];
-  assert.ok(command?.kind === 'operation' && command.outcome.result === 'command' && command.outcome.output.stdout === 'up');
+  assert.ok(command?.kind === 'operation' && command.outcome?.result === 'command' && command.outcome.output.stdout === 'up');
   const write = items[3];
   assert.ok(write?.kind === 'approval' && write.answer === 'allow_once' && write.outcome?.result === 'written');
   const tool = items[4];
@@ -244,4 +244,18 @@ test('repeated approval IDs in worker history are answered in their own turns', 
     { ts: 4, kind: 'ai/approval', payload: { request_id: 1, answer: 'allow_once' } },
   ], { asSubagent: true });
   assert.deepEqual(items.map((item) => item.kind === 'approval' && item.answer), ['deny', 'allow_once']);
+});
+
+test('running operations stay unfolded, match by operationId, and report active operation', () => {
+  const op1 = { op: 'command' as const, command: 'sleep 10' };
+  const op2 = { op: 'command' as const, command: 'ls -la' };
+  const running1: ChatItem = { kind: 'operation', operationId: 11, operation: op1, assessment: readOnly, approved: false, outcome: null };
+  const running2: ChatItem = { kind: 'operation', operationId: 12, operation: op2, assessment: readOnly, approved: false, outcome: null };
+  const laid = rows([ran('uptime'), running1, ran('df -h')]);
+  assert.deepEqual(laid.map((row) => row.kind), ['item', 'item', 'item']);
+  assert.equal(pendingOperationFor([running1, running2], op1, 11), running1);
+  assert.equal(pendingOperationFor([running1, running2], op2, 12), running2);
+  assert.equal(activeOperation([ran('uptime'), running1, running2]), running2);
+  running2.outcome = { result: 'command', output: { stdout: '', stderr: '', exit_code: 0, truncated: false } };
+  assert.equal(activeOperation([ran('uptime'), running1, running2]), running1);
 });

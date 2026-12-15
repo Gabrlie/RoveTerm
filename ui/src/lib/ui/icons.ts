@@ -89,11 +89,13 @@ import wrapText from 'lucide-static/icons/wrap-text.svg?raw';
 import cpu from 'lucide-static/icons/cpu.svg?raw';
 import memory from 'lucide-static/icons/memory-stick.svg?raw';
 import gauge from 'lucide-static/icons/gauge.svg?raw';
+import database from 'lucide-static/icons/database.svg?raw';
 import route from 'lucide-static/icons/route.svg?raw';
 export const icons = {
   cpu,
   memory,
   gauge,
+  database,
   route,
   fileCode,
   externalEdit,
