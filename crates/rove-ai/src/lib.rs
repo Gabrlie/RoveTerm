@@ -11,6 +11,7 @@ pub mod edit;
 pub mod host;
 pub mod llm;
 pub mod mcp;
+pub mod models;
 pub mod policy;
 pub mod quota;
 pub mod review;

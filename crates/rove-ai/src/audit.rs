@@ -502,7 +502,7 @@ impl Auditor {
                     );
                 }
             }
-            AiEvent::Update { .. } => {}
+            AiEvent::Update { .. } | AiEvent::Executing { .. } => {}
             AiEvent::Approval {
                 request_id,
                 operation,
@@ -546,6 +546,7 @@ impl Auditor {
                 assessment,
                 approved,
                 outcome,
+                ..
             } => {
                 self.flush();
                 if matches!(outcome, Outcome::Read { .. } | Outcome::Command { .. })
@@ -710,7 +711,14 @@ mod tests {
             exit_code: Some(0),
             truncated: false,
         };
+        audit.event(&AiEvent::Executing {
+            operation_id: 2,
+            operation: operation.clone(),
+            assessment: assessment.clone(),
+            approved: true,
+        });
         audit.event(&AiEvent::Executed {
+            operation_id: Some(2),
             operation,
             assessment,
             approved: true,

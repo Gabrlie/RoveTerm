@@ -87,8 +87,17 @@ pub enum AiEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// An operation was authorized and is currently executing.
+    Executing {
+        operation_id: u64,
+        operation: Operation,
+        assessment: Assessment,
+        approved: bool,
+    },
     /// An operation ran, or was refused, on the session's host.
     Executed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_id: Option<u64>,
         operation: Operation,
         assessment: Assessment,
         /// `true` when it ran after the user approved it rather than by policy.
@@ -143,6 +152,42 @@ const CHANGED_WHILE_WAITING: &str =
 
 /// Receives a session's events.
 pub type EventSink = Arc<dyn Fn(AiEvent) + Send + Sync>;
+
+/// The worker owns the completion even if the turn awaiting it is cancelled.
+struct Execution {
+    sink: EventSink,
+    operation_id: u64,
+    approved: bool,
+    pending: Option<(Operation, Assessment)>,
+}
+
+impl Execution {
+    fn finish(mut self, outcome: Outcome) {
+        self.report(outcome);
+    }
+
+    fn report(&mut self, outcome: Outcome) {
+        if let Some((operation, assessment)) = self.pending.take() {
+            (self.sink)(AiEvent::Executed {
+                operation_id: Some(self.operation_id),
+                operation,
+                assessment,
+                approved: self.approved,
+                outcome,
+            });
+        }
+    }
+}
+
+impl Drop for Execution {
+    fn drop(&mut self) {
+        if self.pending.is_some() {
+            self.report(Outcome::Failed {
+                error: "operation interrupted, outcome unknown".into(),
+            });
+        }
+    }
+}
 
 /// Gives the recent text of the user's terminal on the session's host, for the agent to see.
 #[async_trait]
@@ -662,12 +707,9 @@ impl AiSession {
         let operation = Operation::WebSearch {
             query: query.to_owned(),
         };
-        let assessment = self.assess(&operation).await;
-        let (allowed, approved) = self.authorize(&operation, &assessment, false).await;
-        if !allowed {
-            self.report(operation, assessment, approved, Outcome::Denied);
-            return Err(ClientError::denied("the user did not allow web search"));
-        }
+        let execution = self
+            .begin(operation, "the user did not allow web search")
+            .await?;
         let count = max_results.unwrap_or(default_max).clamp(1, 20);
         let request = crate::search::SearchQuery {
             query: query.to_owned(),
@@ -677,28 +719,18 @@ impl AiSession {
         match provider.search(&request).await {
             Ok(results) => {
                 let formatted = crate::search::format_results(provider.name(), query, &results);
-                self.report(
-                    operation,
-                    assessment,
-                    approved,
-                    Outcome::WebSearch {
-                        provider: provider.name().to_owned(),
-                        results: results.len(),
-                        content: formatted.clone(),
-                    },
-                );
+                execution.finish(Outcome::WebSearch {
+                    provider: provider.name().to_owned(),
+                    results: results.len(),
+                    content: formatted.clone(),
+                });
                 Ok(formatted)
             }
             Err(error) => {
                 let message = error.to_string();
-                self.report(
-                    operation,
-                    assessment,
-                    approved,
-                    Outcome::Failed {
-                        error: message.clone(),
-                    },
-                );
+                execution.finish(Outcome::Failed {
+                    error: message.clone(),
+                });
                 Err(ClientError::new(acp::code::INTERNAL, message))
             }
         }
@@ -737,14 +769,9 @@ impl AiSession {
             .get()
             .ok_or_else(|| ClientError::invalid("this host keeps no notes"))?;
         let operation = Operation::ReadNotes;
-        let assessment = self.assess(&operation).await;
-        let (allowed, approved) = self.authorize(&operation, &assessment, false).await;
-        if !allowed {
-            self.report(operation, assessment, approved, Outcome::Denied);
-            return Err(ClientError::denied(
-                "the user did not allow reading the notes",
-            ));
-        }
+        let execution = self
+            .begin(operation, "the user did not allow reading the notes")
+            .await?;
         match source.read().await {
             Ok(text) => {
                 let outcome = Outcome::Read {
@@ -753,18 +780,13 @@ impl AiSession {
                     sha256: sha256(text.as_bytes()),
                     truncated: false,
                 };
-                self.report(operation, assessment, approved, outcome);
+                execution.finish(outcome);
                 Ok(text)
             }
             Err(error) => {
-                self.report(
-                    operation,
-                    assessment,
-                    approved,
-                    Outcome::Failed {
-                        error: error.clone(),
-                    },
-                );
+                execution.finish(Outcome::Failed {
+                    error: error.clone(),
+                });
                 Err(ClientError::new(acp::code::INTERNAL, error))
             }
         }
@@ -780,14 +802,9 @@ impl AiSession {
         let operation = Operation::UpdateNotes {
             diff: crate::edit::diff(&previous, text),
         };
-        let assessment = self.assess(&operation).await;
-        let (allowed, approved) = self.authorize(&operation, &assessment, false).await;
-        if !allowed {
-            self.report(operation, assessment, approved, Outcome::Denied);
-            return Err(ClientError::denied(
-                "the user did not allow changing the notes",
-            ));
-        }
+        let execution = self
+            .begin(operation, "the user did not allow changing the notes")
+            .await?;
         match source.write(text).await {
             Ok(()) => {
                 let outcome = Outcome::Written {
@@ -798,18 +815,13 @@ impl AiSession {
                     lines_before: previous.lines().count(),
                     lines_after: text.lines().count(),
                 };
-                self.report(operation, assessment, approved, outcome);
+                execution.finish(outcome);
                 Ok(())
             }
             Err(error) => {
-                self.report(
-                    operation,
-                    assessment,
-                    approved,
-                    Outcome::Failed {
-                        error: error.clone(),
-                    },
-                );
+                execution.finish(Outcome::Failed {
+                    error: error.clone(),
+                });
                 Err(ClientError::invalid(error))
             }
         }
@@ -818,27 +830,17 @@ impl AiSession {
     /// The last `lines` lines of the user's terminal on the host, after the policy allows it.
     pub async fn read_terminal(&self, lines: usize) -> Result<String, ClientError> {
         let operation = Operation::ReadTerminal;
-        let assessment = self.assess(&operation).await;
-        let (allowed, approved) = self.authorize(&operation, &assessment, false).await;
-        if !allowed {
-            self.report(operation, assessment, approved, Outcome::Denied);
-            return Err(ClientError::denied(
-                "the user did not allow reading the terminal",
-            ));
-        }
+        let execution = self
+            .begin(operation, "the user did not allow reading the terminal")
+            .await?;
         let text = match self.terminal.get() {
             Some(source) => source.recent(lines).await,
             None => None,
         };
         let Some(text) = text else {
-            self.report(
-                operation,
-                assessment,
-                approved,
-                Outcome::Failed {
-                    error: "no terminal is open".into(),
-                },
-            );
+            execution.finish(Outcome::Failed {
+                error: "no terminal is open".into(),
+            });
             return Err(ClientError::new(
                 acp::code::NOT_FOUND,
                 "no terminal of this host is open",
@@ -850,7 +852,7 @@ impl AiSession {
             sha256: sha256(text.as_bytes()),
             truncated: false,
         };
-        self.report(operation, assessment, approved, outcome);
+        execution.finish(outcome);
         Ok(text)
     }
 
@@ -1010,6 +1012,28 @@ impl AiSession {
         (allowed, allowed)
     }
 
+    async fn begin(&self, operation: Operation, denial: &str) -> Result<Execution, ClientError> {
+        let assessment = self.assess(&operation).await;
+        let (allowed, approved) = self.authorize(&operation, &assessment, false).await;
+        if !allowed {
+            self.report(operation, assessment, approved, Outcome::Denied);
+            return Err(ClientError::denied(denial));
+        }
+        let operation_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        (self.sink)(AiEvent::Executing {
+            operation_id,
+            operation: operation.clone(),
+            assessment: assessment.clone(),
+            approved,
+        });
+        Ok(Execution {
+            sink: self.sink.clone(),
+            operation_id,
+            approved,
+            pending: Some((operation, assessment)),
+        })
+    }
+
     fn report(
         &self,
         operation: Operation,
@@ -1018,6 +1042,7 @@ impl AiSession {
         outcome: Outcome,
     ) {
         (self.sink)(AiEvent::Executed {
+            operation_id: None,
             operation,
             assessment,
             approved,
@@ -1039,14 +1064,10 @@ impl AiSession {
         let operation = Operation::Command {
             command: command.to_owned(),
         };
-        let assessment = self.assess(&operation).await;
-        let (allowed, approved) = self.authorize(&operation, &assessment, false).await;
-        if !allowed {
-            self.report(operation, assessment, approved, Outcome::Denied);
-            return Err(ClientError::denied("the user did not allow this command"));
-        }
+        let execution = self
+            .begin(operation, "the user did not allow this command")
+            .await?;
         let host = self.host.clone();
-        let sink = self.sink.clone();
         let command = command.to_owned();
         let cwd = cwd.map(str::to_owned);
         let limits = limits.unwrap_or(self.limits);
@@ -1066,12 +1087,7 @@ impl AiSession {
                         error: error.to_string(),
                     },
                 };
-                sink(AiEvent::Executed {
-                    operation,
-                    assessment,
-                    approved,
-                    outcome,
-                });
+                execution.finish(outcome);
                 result
             });
             (worker, guard)
@@ -1097,14 +1113,9 @@ impl AiSession {
         let operation = Operation::ReadFile {
             path: path.to_owned(),
         };
-        let assessment = self.assess(&operation).await;
-        let (allowed, approved) = self.authorize(&operation, &assessment, false).await;
-        if !allowed {
-            self.report(operation, assessment, approved, Outcome::Denied);
-            return Err(ClientError::denied(
-                "the user did not allow reading this file",
-            ));
-        }
+        let execution = self
+            .begin(operation, "the user did not allow reading this file")
+            .await?;
         match host::read_text(self.host.as_ref(), path, &self.limits).await {
             Ok(mut text) => {
                 if skip != 0 || take != usize::MAX {
@@ -1121,18 +1132,13 @@ impl AiSession {
                     sha256: sha256(text.content.as_bytes()),
                     truncated: text.truncated,
                 };
-                self.report(operation, assessment, approved, outcome);
+                execution.finish(outcome);
                 Ok(text)
             }
             Err(error) => {
-                self.report(
-                    operation,
-                    assessment,
-                    approved,
-                    Outcome::Failed {
-                        error: error.to_string(),
-                    },
-                );
+                execution.finish(Outcome::Failed {
+                    error: error.to_string(),
+                });
                 Err(failure(error))
             }
         }
@@ -1157,25 +1163,23 @@ impl AiSession {
         };
         // The contents the approval is about (none when the file does not exist yet).
         let previous = self.write_snapshot(path).await?;
-        let assessment = self.assess(&operation).await;
-        let (allowed, approved) = self.authorize(&operation, &assessment, false).await;
-        if !allowed {
-            self.report(operation, assessment, approved, Outcome::Denied);
-            return Err(ClientError::denied(
-                "the user did not allow writing this file",
-            ));
-        }
+        let execution = self
+            .begin(operation, "the user did not allow writing this file")
+            .await?;
         // Changed by someone else while the approval waited: their change is not overwritten.
-        let now = self.write_snapshot(path).await?;
+        let now = match self.write_snapshot(path).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                execution.finish(Outcome::Failed {
+                    error: error.message.clone(),
+                });
+                return Err(error);
+            }
+        };
         if now.as_ref().map(|text| &text.content) != previous.as_ref().map(|text| &text.content) {
-            self.report(
-                operation,
-                assessment,
-                approved,
-                Outcome::Failed {
-                    error: CHANGED_WHILE_WAITING.into(),
-                },
-            );
+            execution.finish(Outcome::Failed {
+                error: CHANGED_WHILE_WAITING.into(),
+            });
             return Err(ClientError::invalid(CHANGED_WHILE_WAITING));
         }
         match host::write_text(self.host.as_ref(), path, content, &self.limits).await {
@@ -1192,18 +1196,13 @@ impl AiSession {
                         .map_or(0, |text| text.content.lines().count()),
                     lines_after: content.lines().count(),
                 };
-                self.report(operation, assessment, approved, outcome);
+                execution.finish(outcome);
                 Ok(())
             }
             Err(error) => {
-                self.report(
-                    operation,
-                    assessment,
-                    approved,
-                    Outcome::Failed {
-                        error: error.to_string(),
-                    },
-                );
+                execution.finish(Outcome::Failed {
+                    error: error.to_string(),
+                });
                 Err(failure(error))
             }
         }
@@ -1233,14 +1232,9 @@ impl AiSession {
             path: path.to_owned(),
             diff: crate::edit::diff(old, new),
         };
-        let assessment = self.assess(&operation).await;
-        let (allowed, approved) = self.authorize(&operation, &assessment, false).await;
-        if !allowed {
-            self.report(operation, assessment, approved, Outcome::Denied);
-            return Err(ClientError::denied(
-                "the user did not allow editing this file",
-            ));
-        }
+        let execution = self
+            .begin(operation, "the user did not allow editing this file")
+            .await?;
         // Changed while the approval waited: the approved replacement is made on the file as it
         // is now, when it still applies the same way; otherwise nothing is written.
         let fresh = host::read_text(self.host.as_ref(), path, &self.limits)
@@ -1256,14 +1250,9 @@ impl AiSession {
             None => None,
         };
         let Some((content, current)) = redone else {
-            self.report(
-                operation,
-                assessment,
-                approved,
-                Outcome::Failed {
-                    error: CHANGED_WHILE_WAITING.into(),
-                },
-            );
+            execution.finish(Outcome::Failed {
+                error: CHANGED_WHILE_WAITING.into(),
+            });
             return Err(ClientError::invalid(CHANGED_WHILE_WAITING));
         };
         match host::write_text(self.host.as_ref(), path, &content, &self.limits).await {
@@ -1276,18 +1265,13 @@ impl AiSession {
                     lines_before: current.content.lines().count(),
                     lines_after: content.lines().count(),
                 };
-                self.report(operation, assessment, approved, outcome);
+                execution.finish(outcome);
                 Ok(count)
             }
             Err(error) => {
-                self.report(
-                    operation,
-                    assessment,
-                    approved,
-                    Outcome::Failed {
-                        error: error.to_string(),
-                    },
-                );
+                execution.finish(Outcome::Failed {
+                    error: error.to_string(),
+                });
                 Err(failure(error))
             }
         }
@@ -1298,35 +1282,20 @@ impl AiSession {
         let operation = Operation::ListDir {
             path: path.to_owned(),
         };
-        let assessment = self.assess(&operation).await;
-        let (allowed, approved) = self.authorize(&operation, &assessment, false).await;
-        if !allowed {
-            self.report(operation, assessment, approved, Outcome::Denied);
-            return Err(ClientError::denied(
-                "the user did not allow listing this directory",
-            ));
-        }
+        let execution = self
+            .begin(operation, "the user did not allow listing this directory")
+            .await?;
         match host::list_dir(self.host.as_ref(), path, &self.limits).await {
             Ok((entries, more)) => {
-                self.report(
-                    operation,
-                    assessment,
-                    approved,
-                    Outcome::Listed {
-                        entries: entries.len(),
-                    },
-                );
+                execution.finish(Outcome::Listed {
+                    entries: entries.len(),
+                });
                 Ok((entries, more))
             }
             Err(error) => {
-                self.report(
-                    operation,
-                    assessment,
-                    approved,
-                    Outcome::Failed {
-                        error: error.to_string(),
-                    },
-                );
+                execution.finish(Outcome::Failed {
+                    error: error.to_string(),
+                });
                 Err(failure(error))
             }
         }
@@ -1446,12 +1415,9 @@ impl Client for AiSession {
         let operation = Operation::Command {
             command: line.clone(),
         };
-        let assessment = self.assess(&operation).await;
-        let (allowed, approved) = self.authorize(&operation, &assessment, false).await;
-        if !allowed {
-            self.report(operation, assessment, approved, Outcome::Denied);
-            return Err(ClientError::denied("the user did not allow this command"));
-        }
+        let execution = self
+            .begin(operation, "the user did not allow this command")
+            .await?;
         let limits = Limits {
             output: output_limit.map_or(self.limits.output, |limit| limit.min(self.limits.output)),
             ..self.limits
@@ -1459,7 +1425,6 @@ impl Client for AiSession {
         let id = format!("term-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let (sender, done) = watch::channel(None);
         let host = self.host.clone();
-        let sink = self.sink.clone();
         let cwd = cwd.map(str::to_owned);
         let cancel = tokio_util::sync::CancellationToken::new();
         let token = cancel.clone();
@@ -1475,12 +1440,7 @@ impl Client for AiSession {
                     error: error.to_string(),
                 },
             };
-            sink(AiEvent::Executed {
-                operation,
-                assessment,
-                approved,
-                outcome,
-            });
+            execution.finish(outcome);
             let _ = sender.send(Some(result.map_err(|error| error.to_string())));
         });
         self.jobs

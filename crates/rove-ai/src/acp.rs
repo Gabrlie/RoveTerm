@@ -75,6 +75,26 @@ impl ClientError {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ContextBreakdown {
+    pub system_tokens: u64,
+    pub tools_tokens: u64,
+    pub messages_tokens: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct SessionStats {
+    pub turns: u32,
+    pub steps: u32,
+    pub total_input_tokens: u64,
+    pub total_cached_tokens: u64,
+    pub total_output_tokens: u64,
+    pub model_ms: u64,
+    pub tool_ms: u64,
+    pub avg_first_token_ms: Option<u64>,
+    pub avg_tokens_per_second: Option<f64>,
+}
+
 /// What the agent reported about a running session.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -125,6 +145,12 @@ pub enum SessionUpdate {
         output_tokens: Option<u64>,
         first_token_ms: Option<u64>,
         tokens_per_second: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generation_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_breakdown: Option<ContextBreakdown>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<SessionStats>,
     },
 }
 

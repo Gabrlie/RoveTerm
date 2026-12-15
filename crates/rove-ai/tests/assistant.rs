@@ -3,9 +3,10 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rove_ai::assistant::{Assistant, HostMeta};
+use rove_ai::acp::SessionUpdate;
+use rove_ai::assistant::{Assistant, AssistantError, HostMeta};
 use rove_ai::host::LocalHost;
-use rove_ai::llm::{Client, Endpoint, Format};
+use rove_ai::llm::{Client, Endpoint, Format, LlmError, Message};
 use rove_ai::session::{AiEvent, AiSession, Outcome, SessionSettings};
 use rove_ai::{Answer, Risk};
 use serde_json::{Value, json};
@@ -16,6 +17,10 @@ use tokio::sync::mpsc;
 /// Serves the scripted replies in order, one per request; requests after the script never get
 /// an answer. Returns the base URL and the request bodies seen.
 async fn model(replies: Vec<String>) -> (String, Arc<Mutex<Vec<Value>>>) {
+    scripted_model(replies.into_iter().map(|body| (200, body)).collect()).await
+}
+
+async fn scripted_model(replies: Vec<(u16, String)>) -> (String, Arc<Mutex<Vec<Value>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -51,7 +56,7 @@ async fn model(replies: Vec<String>) -> (String, Arc<Mutex<Vec<Value>>>) {
                 .lock()
                 .unwrap()
                 .push(serde_json::from_slice(&raw).unwrap());
-            let Some(body) = replies.next() else {
+            let Some((status, body)) = replies.next() else {
                 // Hold the connection open: the model "thinks" until the turn is cancelled.
                 tokio::spawn(async move {
                     let _keep = (reader, write);
@@ -60,7 +65,7 @@ async fn model(replies: Vec<String>) -> (String, Arc<Mutex<Vec<Value>>>) {
                 continue;
             };
             let head = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                "HTTP/1.1 {status} Response\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                 body.len()
             );
             write.write_all(head.as_bytes()).await.unwrap();
@@ -144,6 +149,31 @@ async fn a_turn_runs_tools_through_the_policy() {
     assert!(!path.exists(), "the write was refused");
 
     let events = drain(&mut received);
+    let operations: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            AiEvent::Executing { operation_id, .. } => Some(("start", Some(*operation_id))),
+            AiEvent::Executed { operation_id, .. } => Some(("finish", *operation_id)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(operations.as_slice(), [("start", Some(a)), ("finish", Some(b)), ("finish", None)] if a == b)
+    );
+    let steps: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            AiEvent::Update {
+                update:
+                    SessionUpdate::Stats {
+                        session: Some(stats),
+                        ..
+                    },
+            } => Some((stats.turns, stats.steps)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(steps, [(1, 1), (1, 1), (1, 2), (1, 2), (1, 3)]);
     let outcomes: Vec<(Risk, &Outcome)> = events
         .iter()
         .filter_map(|event| match event {
@@ -180,6 +210,175 @@ async fn a_turn_runs_tools_through_the_policy() {
         .unwrap()
         .to_owned();
     assert!(second_result.contains("did not allow"));
+}
+
+#[tokio::test]
+async fn tool_loop_without_provider_usage_compacts_before_the_next_request() {
+    let (base, seen) = model(vec![
+        call("c1", "count", json!({})),
+        call("c2", "count", json!({})),
+        call("c3", "count", json!({"extra": "长".repeat(1000)})),
+        say("first tool completed"),
+        say("done"),
+    ])
+    .await;
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let assistant = durable_assistant(
+        &base,
+        Arc::new(|_| Ok(())),
+        Some(Arc::new(CountTools(count.clone()))),
+    )
+    .with_contexts(Default::default(), Some(1000));
+    assert_eq!(
+        assistant.prompt("count three times").await.unwrap(),
+        "end_turn"
+    );
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 3);
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    let messages = &requests[4]["messages"];
+    let user_msg = messages[1]["content"].as_str().unwrap();
+    assert!(user_msg.starts_with("count three times") && user_msg.contains("first tool completed"));
+    for (at, id) in [(2, "c2"), (4, "c3")] {
+        assert_eq!(messages[at]["tool_calls"][0]["id"], id);
+        assert_eq!(messages[at + 1]["tool_call_id"], id);
+    }
+}
+
+#[tokio::test]
+async fn context_overflow_retries_only_the_completion_and_never_replays_a_tool() {
+    let overflow = json!({"error":{"message":"Maximum context length exceeded"}}).to_string();
+    let (base, seen) = scripted_model(vec![
+        (200, call("c1", "count", json!({}))),
+        (400, overflow),
+        (200, say("completed count")),
+        (200, say("done")),
+    ])
+    .await;
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let assistant = durable_assistant(
+        &base,
+        Arc::new(|_| Ok(())),
+        Some(Arc::new(CountTools(count.clone()))),
+    );
+    assert_eq!(assistant.prompt("count once").await.unwrap(), "end_turn");
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[2]["messages"].to_string().contains("counted"));
+    let retried = &requests[3]["messages"];
+    assert_eq!(retried.as_array().unwrap().len(), 2);
+    let retried_user = retried[1]["content"].as_str().unwrap();
+    assert!(retried_user.starts_with("count once") && retried_user.contains("completed count"));
+}
+
+#[tokio::test]
+async fn overflowing_summary_drops_old_history_and_a_second_rejection_is_final() {
+    let (base, seen) = scripted_model(vec![
+        (413, "too many tokens".into()),
+        (400, "context_length_exceeded".into()),
+        (400, "maximum context length".into()),
+        (200, say("must not retry again")),
+    ])
+    .await;
+    let (assistant, _) = assistant(&base, Answer::Deny);
+    assistant
+        .seed(vec![Message::User {
+            text: "old input".repeat(100),
+        }])
+        .await;
+    assert!(matches!(
+        assistant.prompt("new question").await,
+        Err(AssistantError::Llm(LlmError::Http { status: 400, .. }))
+    ));
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    let retried = requests[2]["messages"].to_string();
+    assert!(retried.contains("new question") && !retried.contains("old input"));
+}
+
+#[tokio::test]
+async fn resumed_history_compacts_before_the_first_request_and_reports_usage() {
+    let usage = json!({"usage":{"prompt_tokens":1000,"prompt_cache_hit_tokens":750,"completion_tokens":30}});
+    let (base, seen) = model(vec![
+        say("summary"),
+        format!("data: {usage}\n\n{}", say("finished")),
+    ])
+    .await;
+    let (mut assistant, mut received) = assistant(&base, Answer::Deny);
+    let client = Client::new(
+        Endpoint {
+            format: Format::Chat,
+            base_url: base,
+            model: "gpt-4o".into(),
+            effort: None,
+            max_tokens: None,
+        },
+        "",
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    Arc::get_mut(&mut assistant).unwrap().retarget(
+        client,
+        vec!["gpt-4o".into()],
+        Default::default(),
+        None,
+        true,
+    );
+    assert_eq!(assistant.current_context_window(), Some(128_000));
+    assistant
+        .seed(vec![Message::User {
+            text: "长".repeat(90_000),
+        }])
+        .await;
+    assistant.emit_current_usage();
+    assistant.prompt("continue").await.unwrap();
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[0]["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Summarize")
+    );
+    assert!(
+        requests[1]["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("summary")
+    );
+    let events = drain(&mut received);
+    assert!(
+        matches!(events.first(), Some(AiEvent::Update {update: SessionUpdate::Usage {used, size: 128_000}}) if *used > 102_400)
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AiEvent::Update {
+            update: SessionUpdate::Usage {
+                used: 1000,
+                size: 128_000
+            }
+        }
+    )));
+    let Some(AiEvent::Update {
+        update:
+            SessionUpdate::Stats {
+                context_breakdown: Some(parts),
+                session: Some(stats),
+                generation_ms: Some(_),
+                ..
+            },
+    }) = events.last()
+    else {
+        panic!("missing completion statistics")
+    };
+    assert_eq!(
+        parts.system_tokens + parts.tools_tokens + parts.messages_tokens,
+        1000
+    );
+    assert_eq!(stats.total_input_tokens, 1000);
+    assert_eq!(stats.total_cached_tokens, 750);
+    assert_eq!(stats.total_output_tokens, 30);
 }
 
 #[tokio::test]
