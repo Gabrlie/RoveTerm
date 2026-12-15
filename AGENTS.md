@@ -1,79 +1,39 @@
-# AGENTS.md
+# RoveTerm · 协作入口
 
-RoveTerm 是一款基于 Tauri 2 + Rust 的跨平台智能终端（Windows / macOS / Linux / Android）。改动 `crates/` 或 `src-tauri/` 之前先读 [docs/architecture.md](docs/architecture.md)；写文档遵循 [docs/AGENTS.md](docs/AGENTS.md)。
+## 先读什么
 
-## 仓库布局
+1. 每次先读本页和[文档地图](docs/README.md)。同时检查当前 Git 分支、暂存区与工作树差异，保留他人已有改动与暂存状态。
+2. 接续任务时，先找当前分支的 `docs/plans/current.md`，用实际提交还原进度。没有活动约定时，先核实“继续”指的目标。
+3. 按任务沿相关索引逐层读到对应专题和源码。改用户行为查产品，改职责与数据查架构，改界面查设计，改具体模块查子系统。未涉及的目录与专题不用读。
 
-```
-crates/      Rust 核心 crate，rove-<name>，每个 crate 负责一个 seam 的定义或实现
-  rove-kernel/    Context、服务注册、事件总线、Disposer、Profile
-  rove-session/   终端会话管理、输出合并、回放缓冲
-  rove-pty/       本地 PTY Transport
-  rove-ssh/       SSH Transport、连接复用、known_hosts、ssh_config、SFTP、端口转发
-  rove-fs/        FileSystem seam、本地文件系统、传输队列
-  rove-vault/     凭据加密存储
-  rove-journal/   持久事件日志
-  rove-sync/      端到端加密的多设备同步
-  rove-http/      共享的 HTTPS 客户端构造（rustls + ring）
-  rove-ai/        AI Agent：命令风险分级、审批策略、ACP 客户端
-  rove-tailscale/ 桌面端尾网设备发现
-  rove-ops/       持久运维任务、授权范围与 worker 调度
-src-tauri/   desktop / mobile profile 的应用外壳，只做 IPC 适配
-ui/          Svelte 5 + TypeScript + xterm.js 前端
-tools/       开发工具（devsshd 测试 SSH 服务器）
-docs/        文档（docs/AGENTS.md）
-scripts/     文档检查等脚本
-```
+执行以下操作前必须先查阅对应约定（同一会话内已读且内容未变的无需重复读取）：
 
-## 命令
+| 即将执行的操作 | 必须查阅 |
+| --- | --- |
+| 本会话首次切分支或提交 | [Git 与交付](docs/engineering/git.md) |
+| 新增或调整界面 | [界面设计](docs/design/README.md) |
+| 判断是否需要或追加验证 | [验证取舍](docs/engineering/testing.md) |
+| 新增、拆分或移动文档 | [文档维护](docs/engineering/documentation.md) |
+| 询问版本号、发布或线上热修复 | [版本约定](docs/engineering/versioning.md) |
 
-```sh
-pnpm install                     # 前端依赖，node >= 24
-pnpm tauri dev                   # 启动桌面开发版
-pnpm tauri build                 # 打包
-cargo test -p <crate> <filter>   # 只跑受影响 crate 的测试
-cargo clippy -p <crate> --all-targets
-cargo run -p devsshd -- --addr 127.0.0.1:2222   # 本地测试 SSH 服务器
-node scripts/check-docs.mjs      # 文档字数上限与相对链接检查
-```
+核心不可违背约束（细节见[架构](docs/architecture/README.md)与[安全模型](docs/architecture/security.md)）：新行为挂扩展点不改内核语义；注册即副作用（返回 `Disposer`）；密钥与凭据不落明文、不写日志与测试夹具；外部输入（IPC、ACP Agent、远端服务器）在边界校验；AI 可见与执行操作均须可从 Journal 还原（用户主动删除对话除外）；UI 文案走 i18n，应用快捷键只经 `actions` 表注册。
 
-## 约定
+## 什么时候开始写
 
-- **插件，不改内核**：新行为挂到 [architecture.md 的归属表](docs/architecture.md#新行为的归属位置) 列出的扩展点上；改动 `rove-kernel` 的语义需同步更新 architecture.md。
-- **注册即副作用**：每一项服务注册或事件监听都返回 `Disposer`，插件卸载时 drop 即撤销（[kernel](docs/subsystems/kernel.md)）。
-- **能力 seam 由 Definition / Provider / Consumer 三个角色组成**，新增能力时三者一起设计（[术语](docs/glossary.md#seam)）。
-- **Waterfall 监听器必须调用 `next`** 才能把请求交给下一层；不调用即短路。
-- **AI 可见即已记录**：AI 能看到的输入、执行过的命令、读写过的文件都必须能从 Journal 还原；用户主动删除的对话除外。
-- **跨边界 ID 用 newtype**（`SessionId`、`HostId`），不用裸 `String` / `Uuid`。
-- **显式优于隐式**：默认值在所属实现里通过 `resolve(request) -> Spec` 一步确定，不在执行路径里藏 `unwrap_or(default)`。
-- **插件里不写死可调参数**：随部署变化的取值放进校验过的配置字段；协议常量和安全不变量保持固定。
-- **配置错误立即失败**：能在加载时发现的错误在加载时报出，不静默跳过。
-- **密钥不落明文**：密码、私钥、passphrase、token 只以密文写入 vault；不写日志、不写 JSON、不写测试夹具（[security.md](docs/security.md)）。
-- **外部输入不可信**：IPC 参数、Agent 进程消息、远程服务器数据都在边界校验；同进程内的类型化调用信任类型系统。
-- **错误用 `thiserror` 定义的类型化枚举**，库 crate 不 `unwrap` / `expect` 外部输入；空的错误分支要写明原因。
-- **UI 文案走 i18n 字典**，不在组件里写死；应用快捷键只通过 actions 表注册（[ui](docs/subsystems/ui.md)）。
-- **注释写契约，不写推理过程**；不复述代码。
-- **文档跟随代码**：改动行为时在同一个提交里更新 crate README 和对应的 subsystems 页。
+咨询、排查、评审和方案讨论先只读。新功能、改布局或交互、改默认行为、改变兼容性时，无论当前对话模式如何，都先说明用户能看到的效果、保留的行为、验收样例（分多项时附提交顺序），等用户选定后再写项目文件。首个界面没有定稿时，先给一页可运行样板，用户看过再铺开。
 
-## 测试
+已明确批准的范围、已知正确行为的局部修复或准确替换，简述范围后直接执行。用户要求直接执行时，可跳过已明确的方案确认；仍会改变产品行为的未决选择继续由用户决定。只问仓库无法回答且会改变结果的问题，路线图和历史想法不自动成为任务。
 
-- 只测逻辑，不写截图或像素类 UI 测试（[testing.md](docs/testing.md)）。
-- 代码改动后只跑受影响 crate 的测试；纯文档改动不跑测试，只检查文档。
-- 缺少相关测试时补上针对性测试，不用全量测试代替。
+仅实现已确认的用户能力及其必要技术条件。新增设置项、用户入口、快捷键、持久化行为、兼容模式或额外功能须单独确认；发现可改进之处可简短提出，不随当前任务实施。
 
-## 分支与交付
+## 何时停止验证
 
-- **先核对工作区**：修改前确认实际 worktree、Git 分支和已有差异；新分支遵循[项目分支规范](docs/development.md#分支规范)。
-- **开发包含提交**：每个原子任务验证后立即本地提交，再开始下一项；只读或明确要求暂不提交的任务按用户要求处理（[交付流程](docs/development.md#开发交付教程)）。
-- **提交后交付**：完成前核对本任务改动均已提交，报告分支、提交 hash 与验证结果；保留既有差异，阻塞时说明剩余改动（[交付流程](docs/development.md#开发交付教程)）。
+默认不新增测试代码、不跑全量测试或重型打包。验证以本次明确要解决的问题为边界，选择能判断正确性的最轻量检查；静态检查已能定论时即停，定向用例已覆盖编译或类型检查时不重复执行。只有已确认的验收条件尚未得到判断，或实际运行暴露新的相关异常时，才追加验证。自上次验证后代码未再改动时，提交、合并和收尾都不触发重跑。细则见[验证取舍](docs/engineering/testing.md)。
 
-## 提交
+## 怎样交付
 
-- Conventional Commits：`type(scope): subject`，scope 用 crate 或模块名。
-- 不添加任何署名行（包括 `Co-Authored-By`）。
-- 一个提交只做一个原子任务；功能的文档和代码在同一个提交里。
-- 提交 body 用 `- ` 无序列表，每点一行，使用真实换行。
+按可独立验收的结果分项，完成一项后审阅差异并本地提交，拿到哈希再开始下一项；提交前核对不夹带 `.env`、密钥、本地数据或无关临时文件。已有他人暂存且路径与本项完全独立时，仅提交本项指定路径；存在路径重叠且无法安全分离时暂停提交并说明，不自行重置暂存区。用户要求暂不提交时保留工作树。推送、合并、发布、引入重型外部依赖，以及 `git reset --hard`、`git clean -fd`、改写已推送历史等破坏性操作均按用户明确指令。
 
-## 编辑本文件
+日常提交不递增产品版本。问版本只给建议，准备发版最多做到本地提交，打标签需用户明确授权。
 
-`CLAUDE.md` 是指向本文件的符号链接，编辑本文件即可。每条规则保持 1–3 行并链接到它的归宿文档。
+只改会因本次变更而失真的文档。实际实现与已定行为不一致时，先判别缺陷还是资料过期。涉及产品取舍时由用户决定。调整协作规则需要用户明确决定。

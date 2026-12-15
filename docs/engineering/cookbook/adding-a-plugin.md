@@ -1,6 +1,6 @@
 # 新增一个插件
 
-本指南带你新增一个插件并在 profile 中启用。设计理由见[决策 0004](../decisions/0004-static-plugin-kernel.md)。
+本指南带你新增一个插件并在 profile 中启用。设计理由见[决策 0004](../../decisions/0004-static-plugin-kernel.md)。
 
 1. **确定 seam**。如果插件提供一项新能力，先在 Definition 所属的 crate 里写 trait；如果实现已有的 seam，直接依赖该 trait。
 2. **定义配置**。为插件写一个配置结构，标注 `#[derive(Deserialize)]` 和 `#[serde(deny_unknown_fields, default)]`。

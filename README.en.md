@@ -13,7 +13,7 @@
 [![Svelte 5](https://img.shields.io/badge/Svelte-5-FF3E00?logo=svelte&logoColor=white)](package.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-16A34A)](LICENSE)
 
-[🇨🇳 简体中文](README.md) • [🇺🇸 English](README.en.md) • [📝 Changelog](CHANGELOG.md) • [📖 Development Guide](docs/development.md) • [🏗️ Architecture](docs/architecture.md) • [🐛 Issues](https://github.com/Gabrlie/RoveTerm/issues)
+[🇨🇳 简体中文](README.md) • [🇺🇸 English](README.en.md) • [📝 Changelog](CHANGELOG.md) • [📖 Docs Map](docs/README.md) • [🏗️ Architecture](docs/architecture/README.md) • [🐛 Issues](https://github.com/Gabrlie/RoveTerm/issues)
 
 </div>
 
@@ -99,7 +99,7 @@ pnpm release:prepare --tag v0.2.0
 
 For a manual macOS release, add `APPLE_SIGNING_IDENTITY="-"` to the build command. The example uses a passwordless updater key.
 
-> See [docs/development.md](docs/development.md) for multi-machine `--merge-latest` merging, platform notes, and test commands.
+> Developers start from [docs/README.md](docs/README.md); see [Build & Release](docs/engineering/build.md) for cross-platform packaging and release details.
 
 ## 🏗️ Technical Architecture
 

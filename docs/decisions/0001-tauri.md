@@ -23,4 +23,4 @@ RoveTerm 需要覆盖 Windows、macOS、Linux 和 Android，同时把内存占�
 
 ## 验证
 
-release 构建的空闲内存和冷启动时间达到 [testing.md](../testing.md#性能基线) 中的目标。
+release 构建的空闲内存和冷启动时间达到 [testing.md](../engineering/testing.md#性能基线) 中的目标。

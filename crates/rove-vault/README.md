@@ -1,6 +1,6 @@
 # rove-vault
 
-存储主机、主机凭据、known_hosts 和端口转发规则；凭据用设备主密钥派生的密钥加密。参考见 [docs/subsystems/vault.md](../../docs/subsystems/vault.md)，密钥层级见 [docs/security.md](../../docs/security.md)。
+存储主机、主机凭据、known_hosts 和端口转发规则；凭据用设备主密钥派生的密钥加密。参考见 [docs/subsystems/vault.md](../../docs/subsystems/vault.md)，密钥层级见 [docs/architecture/security.md](../../docs/architecture/security.md)。
 
 ## 契约
 

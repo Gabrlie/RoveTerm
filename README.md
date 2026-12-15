@@ -13,7 +13,7 @@
 [![Svelte 5](https://img.shields.io/badge/Svelte-5-FF3E00?logo=svelte&logoColor=white)](package.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-16A34A)](LICENSE)
 
-[🇨🇳 简体中文](README.md) • [🇺🇸 English](README.en.md) • [📝 更新日志](CHANGELOG.md) • [📖 开发文档](docs/development.md) • [🏗️ 架构设计](docs/architecture.md) • [🐛 问题反馈](https://github.com/Gabrlie/RoveTerm/issues)
+[🇨🇳 简体中文](README.md) • [🇺🇸 English](README.en.md) • [📝 更新日志](CHANGELOG.md) • [📖 文档地图](docs/README.md) • [🏗️ 架构设计](docs/architecture/README.md) • [🐛 问题反馈](https://github.com/Gabrlie/RoveTerm/issues)
 
 </div>
 
@@ -99,7 +99,7 @@ pnpm release:prepare --tag v0.2.0
 
 在 macOS 上手动发布时，给构建命令加上 `APPLE_SIGNING_IDENTITY="-"`。上例使用无密码的更新签名密钥。
 
-> 更多构建细节、多机合并 `latest.json`（`--merge-latest`）与测试命令见 [docs/development.md](docs/development.md)。
+> 开发者从[文档地图](docs/README.md)进入；更多跨平台构建与发版细节见 [构建与发版](docs/engineering/build.md)。
 
 ## 🏗️ 技术架构
 

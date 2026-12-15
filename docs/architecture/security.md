@@ -1,6 +1,6 @@
 # 安全模型
 
-本文描述 RoveTerm 保护的资产、信任边界和密钥层级。各子系统的实现细节见对应的 [subsystems](subsystems/README.md) 页面。
+本文描述 RoveTerm 保护的资产、信任边界和密钥层级。各子系统的实现细节见对应的 [subsystems](../subsystems/README.md) 页面。
 
 ## 资产
 
@@ -24,7 +24,7 @@
 
 ## 密钥层级
 
-```
+```text
 桌面系统钥匙串 / Android Keystore / iOS Keychain
   └─ 设备主密钥（随机 32 字节，每台设备一把）
        └─ HKDF → vault 加密密钥 → XChaCha20-Poly1305 按字段加密凭据（AAD 绑定记录 ID 与字段名）
@@ -61,11 +61,11 @@
 
 ## 文件编辑
 
-外部编辑器由用户按设备配置，经独立参数启动，不通过 shell。编辑器读取应用数据目录下的本机明文副本，副本不参与同步、不受 vault 字段加密保护；Unix 目录与初始文件权限分别为 `0700` 和 `0600`，Windows 依赖用户数据目录的访问控制。副本保留与写回规则见 [文件编辑](subsystems/fs.md#文本编辑)。
+外部编辑器由用户按设备配置，经独立参数启动，不通过 shell。编辑器读取应用数据目录下的本机明文副本，副本不参与同步、不受 vault 字段加密保护；Unix 目录与初始文件权限分别为 `0700` 和 `0600`，Windows 依赖用户数据目录的访问控制。副本保留与写回规则见 [文件编辑](../subsystems/fs.md#文本编辑)。
 
 ## Tailscale
 
-Tailscale 设备身份用本机 vault 密钥加密，留在当前设备。注册密钥和浏览器登录 URL 只在内存中使用。打开浏览器时，Rust 端读取当前连接的 HTTP(S) 登录地址。尾网 SSH 连接经 SSH 认证、host key 校验和 AI 审批。接口边界见 [tailscale](subsystems/tailscale.md)。
+Tailscale 设备身份用本机 vault 密钥加密，留在当前设备。注册密钥和浏览器登录 URL 只在内存中使用。打开浏览器时，Rust 端读取当前连接的 HTTP(S) 登录地址。尾网 SSH 连接经 SSH 认证、host key 校验和 AI 审批。接口边界见 [tailscale](../subsystems/tailscale.md)。
 
 ## AI
 
@@ -75,17 +75,17 @@ Tailscale 设备身份用本机 vault 密钥加密，留在当前设备。注册
 - AI 执行过的命令、读写过的文件、审批结果都写入 Journal。
 - 持久运维任务冻结目标主机及连接身份，实际操作权限取任务范围与实时 Policy 的交集。交互任务遵循实时审批模式，`Dangerous` 操作始终需要人工确认；无人值守的定时任务默认只读，启用 `schedule.allow_changes` 后才允许审阅者放行修改。只读任务的 `AiSession::restrict_read_only` 约束在 `set_mode`、会话授权和审阅之后仍生效。
 - 运维任务的输入、工具正文、报告和检查点密封到本机 `ops/private` 审计，任务元数据保存状态及 `PrivateRef`。私有正文与检查点不参与同步，执行队列归属于当前设备；同步对话不会转移执行权。
-- 未知的远端修改先保留为待核对状态，用户核对服务器后明确确认才允许继续；模型追加输入不能自动解除该状态。应用重启只恢复任务状态，旧的一次性审批不重复使用。恢复边界见 [ops](subsystems/ops.md#恢复和跟进)。
+- 未知的远端修改先保留为待核对状态，用户核对服务器后明确确认才允许继续；模型追加输入不能自动解除该状态。应用重启只恢复任务状态，旧的一次性审批不重复使用。恢复边界见 [ops](../subsystems/ops.md#恢复和跟进)。
 
 ## 应用更新
 
-桌面端更新经 `tauri-plugin-updater` 读取签名清单 `latest.json`，安装前使用 `src-tauri/tauri.conf.json` 内置的 minisign 公钥校验包体签名；私钥只留在构建机本地（如 `~/.tauri/roveterm.key`），不进入仓库、不写日志。稳定通道读取 `/releases/latest/download/latest.json`，测试通道先通过 GitHub Releases API 选取版本最高的非草稿发布并校验标签格式，再将桌面更新器定向到该标签下的 `latest.json`（同样校验 minisign 签名）。Rust 命令不接受前端传入任意下载地址，跳转发布页及 Android 清单 `latest-android.json` 的包体链接均限制在 `https://github.com/Gabrlie/RoveTerm/releases` 下，且 Android 清单校验 64 位十六进制 SHA-256 摘要。
+桌面端更新经 `tauri-plugin-updater` 读取签名清单 `latest.json`，安装前使用 `src-tauri/tauri.conf.json` 内置的 minisign 公钥校验包体签名；私钥只留在构建机本地（如 `~/.tauri/roveterm.key`），不进入仓库、不写日志。稳定更新读取 `/releases/latest/download/latest.json`，按需检索测试版时通过 GitHub Releases API 校验标签并同样验证 minisign 签名。Rust 命令不接受前端传入任意下载地址，跳转发布页及 Android 清单 `latest-android.json` 的包体链接均限制在 `https://github.com/Gabrlie/RoveTerm/releases` 下，且 Android 清单校验 64 位十六进制 SHA-256 摘要。
 
 ## 日志
 
 日志、错误信息和 Journal 事件中不写入任何凭据明文。
 
-无人值守（定时任务）时没有人回答审批：只读操作直接执行，允许修改（`schedule.allow_changes`）时其余操作全部交由判断者附带风险标注审阅，判断者确信放行才执行，未放行或出错则拒绝并列入报告的"需要你决定"，从不因等待审批而挂起。任务未开启"允许修改"（默认）时不设判断者且启用只读范围约束，所有非只读操作均被拒绝；定时任务仅在指定设备的应用运行期间执行。敏感文件读取、危险操作、不透明或内联脚本均不写入命令级会话授权。
+无人值守（定时任务）时没有人回答审批：只读操作直接执行，允许修改（`schedule.allow_changes`）时其余操作全部交由判断者附带风险标注审阅，判断者确信放行才执行，未放行或出错则拒绝并列入报告的“需要你决定”，从不因等待审批而挂起。任务未开启“允许修改”（默认）时不设判断者且启用只读范围约束，所有非只读操作均被拒绝；定时任务仅在指定设备的应用运行期间执行。敏感文件读取、危险操作、不透明或内联脚本均不写入命令级会话授权。
 
 开放给本机智能体（默认关闭）时，`mcp.json` 中的 token 允许本机任何能以当前用户身份读取该文件的进程经回环端口使用已保存的主机；所有操作仍经审批模式、规则与审阅者，并记入 Journal，凭据不离开 vault。关闭开关即删除文件并停止监听。
 
