@@ -119,13 +119,14 @@ export function nextVersion(currentRaw, { channel = 'stable', part = null, base 
       return `${bumpCore(part)}-beta.1`;
     }
     if (current.pre) {
-      const betaMatch = /^beta\.(\d+)$/i.exec(current.pre);
-      if (betaMatch) {
-        return `${current.major}.${current.minor}.${current.patch}-beta.${Number(betaMatch[1]) + 1}`;
+      const preMatch = /^(alpha|beta|rc)\.(\d+)$/i.exec(current.pre);
+      if (preMatch) {
+        return `${current.major}.${current.minor}.${current.patch}-${preMatch[1].toLowerCase()}.${Number(preMatch[2]) + 1}`;
       }
       return `${current.major}.${current.minor}.${current.patch}-beta.1`;
     }
-    return `${bumpCore('minor')}-beta.1`;
+    // 0.x reserves minor for incompatible changes; 1.x+ uses minor for compatible features.
+    return `${bumpCore(current.major === 0 ? 'patch' : 'minor')}-beta.1`;
   }
 
   if (!part && current.pre) {

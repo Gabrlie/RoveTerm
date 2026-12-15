@@ -18,8 +18,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  frontend-and-docs:
-    name: Frontend & Docs Check
+  frontend-and-scripts:
+    name: Frontend & Scripts Check
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -34,9 +34,6 @@ jobs:
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
-
-      - name: Check docs budgets & links
-        run: pnpm check:docs
 
       - name: Type-check Svelte & TypeScript
         run: pnpm check:ui

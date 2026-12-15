@@ -36,7 +36,7 @@ export function installGitHooks(root = sourceRoot) {
   const topLevel = realpathSync(git(root, ['rev-parse', '--show-toplevel']));
   if (root !== topLevel) throw new Error('Git 工作区根目录与源码目录不一致，未修改 hooks 配置。');
   const hooksDir = join(root, '.githooks');
-  for (const name of ['pre-commit', 'commit-msg', 'pre-push']) {
+  for (const name of ['commit-msg']) {
     if (!isExecutableFile(join(hooksDir, name))) {
       throw new Error(`项目钩子 .githooks/${name} 缺失或不可执行，未修改 hooks 配置。`);
     }

@@ -233,9 +233,11 @@ describe('scripts/release.mjs', () => {
     assert.throws(() => resolveChannel('0.3.0', 'beta'));
     assert.throws(() => resolveChannel('0.3.0', 'canary'));
 
-    assert.equal(nextVersion('0.2.1', { channel: 'beta' }), '0.3.0-beta.1');
-    assert.equal(nextVersion('0.2.1', { channel: 'beta', part: 'patch' }), '0.2.2-beta.1');
+    assert.equal(nextVersion('0.2.1', { channel: 'beta' }), '0.2.2-beta.1');
+    assert.equal(nextVersion('0.2.1', { channel: 'beta', part: 'minor' }), '0.3.0-beta.1');
+    assert.equal(nextVersion('1.4.7', { channel: 'beta' }), '1.5.0-beta.1');
     assert.equal(nextVersion('0.3.0-beta.1', { channel: 'beta' }), '0.3.0-beta.2');
+    assert.equal(nextVersion('0.3.0-rc.1', { channel: 'beta' }), '0.3.0-rc.2');
     assert.equal(nextVersion('0.2.1', { channel: 'beta', base: '0.4.0' }), '0.4.0-beta.1');
     assert.equal(nextVersion('0.3.0-beta.2', { channel: 'stable' }), '0.3.0');
     assert.equal(nextVersion('0.2.1', { channel: 'stable' }), '0.2.2');
