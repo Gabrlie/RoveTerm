@@ -5,6 +5,24 @@ This file documents notable changes to RoveTerm in both Simplified Chinese and E
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-15
+
+### 中文更新日志
+
+- **三合一 AI 用量弹窗、内置模型上下文窗口与自动压缩加固**：将 AI 输入卡片的用量弹窗改版为「上下文 / Token 用量 / 会话统计」三合一视图，展示百分比、已用/最大上下文、三色分段条与系统提示词/工具定义/对话消息明细，累计总 Token、缓存命中率、未缓存输入、缓存读取与输出，以及轮数/步数、模型用时、工具调用用时、平均首字时间（TTFT）与输出速度（TPS）（ACP 智能体保留底部套餐额度），并修复非零小占比圆环显示为 `0%` 的问题；新增内置模型上下文窗口回退表（覆盖 DeepSeek、OpenAI、Anthropic、Gemini、Qwen、GLM、Kimi、MiniMax 等），并补全长对话恢复预压缩、单轮多步工具循环压缩（保持严格角色交替与工具配对）、按窗口比例裁剪及 HTTP 400/413 超限单次应急重试。
+- **命令运行中实时条目与可展开详情**：为 AI 会话十类主机操作新增获准执行前的 `Executing` 实时事件与 `operation_id` 配对及中断兜底；命令、文件读写与编辑在执行期间立即显示为带动态状态的运行条目，可随时点击展开查看完整命令或差异，输入框上方状态行同步提示当前正在执行的操作。
+- **AI 历史弹窗实时刷新**：在审计记录写入、重命名、删除及同步落盘时发出实时变更事件，并为历史查询支持 `seq` 增量游标；打开 AI 历史弹窗后，会话列表与当前对话/审计视图自动防抖实时刷新，同时保留已展开详情、改名输入与向上翻阅时的滚动位置。
+- **同步重试失败提示与 AI 面板标题栏修复**：修复底部状态栏点击同步图标重试失败时静默吞错的问题，重试失败弹出明确错误提示、从失败恢复弹出成功提示，并在短时间内重复触发相同通知时于原卡片脉冲高亮并递增 `×N` 计数；修复窄面板下 AI 顶栏服务商名称与对话标题重叠的问题。
+- **分层文档与协作工程规范重构**：按产品、架构、设计、工程、子系统与决策重构项目文档目录，精简本地 Git 钩子为 `commit-msg` 中文 Conventional Commits 校验，并调整 `0.x` 统一发版线版本脚本与 CI 流程。
+
+### English Changelog
+
+- **3-in-1 AI Usage Popover, Built-in Context Windows & Hardened Auto-Compaction**: Redesigned `UsageMeter` into a unified **Context / Token Usage / Session Stats** popover showing percentage, used/max tokens, a 3-color segmented bar with System Prompt / Tool Definitions / Messages breakdown, cumulative token totals (cache hit rate, uncached input, cache read, output), and turns/steps, model time, tool time, average TTFT, and output TPS (keeping ACP plan limits for Codex/Claude Code), while fixing the progress ring appearing empty on small non-zero percentages; added a built-in model context window fallback table (DeepSeek, OpenAI, Anthropic, Gemini, Qwen, GLM, Kimi, MiniMax, etc.) and hardened auto-compaction with resumed-session estimation, intra-turn tool-loop compaction preserving strict role alternation and tool pairing, window-scaled history trimming, and single reactive retry on HTTP 400/413 context overflow.
+- **Live Running Command Rows & Inspectable Details**: Added `AiEvent::Executing` paired via `operation_id` (with drop-based interruption safety) across all host operations so commands, edits, and file actions appear immediately while running, can be expanded mid-flight to inspect full commands or diffs, and surface the active operation in the status bar above the composer.
+- **Real-Time AI History Updates**: Emits live `ai-audit-changed` notifications on journal persistence, rename, delete, and sync with `seq`-based incremental `ai_records` queries; `AuditDialog` refreshes session lists and appends records live with debouncing while preserving selection, expanded details, inline rename, and scroll position.
+- **Sync Retry Feedback & AI Header Overlap Fix**: Fixed clicking the status bar sync button silently swallowing retry failures, adding explicit error/recovery toasts plus visual pulse and `×N` repeat count on duplicate active notifications; fixed the provider selector overlapping the conversation title in narrow AI panels.
+- **Layered Documentation & Streamlined Git/Release Workflow**: Reorganized documentation into layered product/architecture/design/engineering/subsystem/decision directories, simplified local Git hooks to `commit-msg` validation, and aligned release scripts and CI with the unified `0.x` release line.
+
 ## [0.3.1] - 2026-12-07
 
 ### 中文更新日志
