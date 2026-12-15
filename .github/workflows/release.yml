@@ -248,7 +248,7 @@ jobs:
         with:
           name: release-macos
           path: staging
-          retention-days: 1
+          retention-days: 3
           if-no-files-found: error
 
   build-windows:
@@ -322,7 +322,7 @@ jobs:
         with:
           name: release-windows-${{ matrix.arch }}
           path: staging
-          retention-days: 1
+          retention-days: 3
           if-no-files-found: error
 
   build-linux:
@@ -429,7 +429,7 @@ jobs:
         with:
           name: release-linux-${{ matrix.arch }}
           path: staging
-          retention-days: 1
+          retention-days: 3
           if-no-files-found: error
 
   build-android:
@@ -526,7 +526,7 @@ jobs:
         with:
           name: release-android-arm64
           path: staging
-          retention-days: 1
+          retention-days: 3
           if-no-files-found: error
 
   publish:
@@ -541,8 +541,10 @@ jobs:
       always() &&
       needs.preflight.result == 'success' &&
       needs.preflight.outputs.publish_release == 'true' &&
-      !contains(needs.*.result, 'failure') &&
-      !contains(needs.*.result, 'cancelled')
+      (needs.preflight.outputs.run_macos != 'true' || needs.build-macos.result == 'success') &&
+      (needs.preflight.outputs.windows_matrix == '[]' || needs.build-windows.result == 'success') &&
+      (needs.preflight.outputs.linux_matrix == '[]' || needs.build-linux.result == 'success') &&
+      (needs.preflight.outputs.run_android != 'true' || needs.build-android.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -565,6 +567,64 @@ jobs:
 
       - name: Inspect downloaded artifacts
         run: find ci-artifacts -type f | sort
+
+      - name: Verify expected platform artifacts
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          REQUIRE_SIGNING: ${{ needs.preflight.outputs.require_signing }}
+          RUN_MACOS: ${{ needs.preflight.outputs.run_macos }}
+          RUN_ANDROID: ${{ needs.preflight.outputs.run_android }}
+          WINDOWS_MATRIX: ${{ needs.preflight.outputs.windows_matrix }}
+          LINUX_MATRIX: ${{ needs.preflight.outputs.linux_matrix }}
+        run: |
+          node --input-type=module - <<'EOF'
+          import { existsSync, readdirSync } from 'node:fs';
+          import { join } from 'node:path';
+
+          const root = 'ci-artifacts';
+          const signing = process.env.REQUIRE_SIGNING === 'true';
+          const isPrerelease = (process.env.VERSION || '').includes('-');
+          const missing = [];
+
+          const requireSuffix = (dir, suffix) => {
+            const full = join(root, dir);
+            const ok =
+              existsSync(full) &&
+              readdirSync(full).some((name) => name.toLowerCase().endsWith(suffix.toLowerCase()));
+            if (!ok) missing.push(`${dir}/*${suffix}`);
+          };
+
+          if (process.env.RUN_MACOS === 'true') {
+            requireSuffix('universal-apple-darwin', '.dmg');
+            requireSuffix('aarch64-apple-darwin', '.dmg');
+            requireSuffix('x86_64-apple-darwin', '.dmg');
+            if (signing) {
+              requireSuffix('universal-apple-darwin', '.app.tar.gz');
+              requireSuffix('universal-apple-darwin', '.app.tar.gz.sig');
+            }
+          }
+
+          for (const entry of JSON.parse(process.env.WINDOWS_MATRIX || '[]')) {
+            requireSuffix(entry.target, '-setup.exe');
+            if (signing) requireSuffix(entry.target, '-setup.exe.sig');
+          }
+
+          for (const entry of JSON.parse(process.env.LINUX_MATRIX || '[]')) {
+            requireSuffix(entry.target, '.AppImage');
+            requireSuffix(entry.target, '.deb');
+            if (!isPrerelease) requireSuffix(entry.target, '.rpm');
+            if (signing) requireSuffix(entry.target, '.AppImage.sig');
+          }
+
+          if (process.env.RUN_ANDROID === 'true') {
+            requireSuffix('android-arm64-v8a', '.apk');
+          }
+
+          if (missing.length > 0) {
+            throw new Error(`Refusing to publish incomplete release; missing expected artifacts: ${missing.join(', ')}`);
+          }
+          console.log('All expected platform artifacts verified.');
+          EOF
 
       - name: Prepare manifests & publish GitHub Release
         env:
