@@ -460,6 +460,7 @@ pub fn run() {
             commands::forward::forward_delete,
             commands::forward::forward_start,
             commands::forward::forward_stop,
+            commands::forward::forward_open_browser,
             commands::host::host_list,
             commands::host::host_create,
             commands::host::host_update,

@@ -3,9 +3,9 @@
 use std::sync::Arc;
 
 use rove_ssh::{ForwardState, ForwardStatus, Forwards};
-use rove_vault::{ForwardDraft, ForwardId, ForwardRule, HostId};
+use rove_vault::{ForwardDraft, ForwardId, ForwardRule, ForwardSpec, HostId};
 use serde::Serialize;
-use tauri::State;
+use tauri::{AppHandle, State};
 
 use crate::connect::{Source, with_connection};
 use crate::error::CommandError;
@@ -115,6 +115,75 @@ pub fn forward_stop(state: State<'_, AppState>, id: String) -> Result<bool, Comm
     Ok(state.forwards.stop(id.parse()?))
 }
 
+fn connectable_host(bind_host: &str) -> String {
+    let trimmed = bind_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let lower = trimmed.to_ascii_lowercase();
+    let host = match lower.as_str() {
+        "" | "0.0.0.0" => "127.0.0.1",
+        "::" | "0:0:0:0:0:0:0:0" => "::1",
+        _ => trimmed,
+    };
+    if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    }
+}
+
+fn forward_browser_url(status: &ForwardStatus) -> Result<String, CommandError> {
+    if status.state != ForwardState::Running || status.bound_port == 0 {
+        return Err(CommandError::new(
+            "forward.not_running",
+            "forwarding rule is not running",
+        ));
+    }
+    match &status.spec {
+        ForwardSpec::Local {
+            bind_host,
+            dest_port,
+            ..
+        } => {
+            let scheme = if *dest_port == 443 || status.bound_port == 443 {
+                "https"
+            } else {
+                "http"
+            };
+            Ok(format!(
+                "{scheme}://{}:{}",
+                connectable_host(bind_host),
+                status.bound_port
+            ))
+        }
+        ForwardSpec::Remote { .. } | ForwardSpec::Dynamic { .. } => Err(CommandError::new(
+            "forward.browser_unsupported",
+            "only running local forwards can be opened in a browser",
+        )),
+    }
+}
+
+/// Opens a running local port forward in the system browser. The URL is derived on the Rust side
+/// from the live forward status rather than accepted from the WebView.
+#[tauri::command]
+pub async fn forward_open_browser(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), CommandError> {
+    let status = state
+        .forwards
+        .status(id.parse()?)
+        .ok_or_else(|| CommandError::new("forward.not_running", "forwarding rule is not running"))?;
+    let url = forward_browser_url(&status)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::reveal::open_url(&app, &url).map_err(|error| CommandError::new("app.io", error))
+    })
+    .await
+    .map_err(|error| CommandError::new("app.task", error.to_string()))?
+}
+
 /// Starts the host's auto-start rules on its live connection. Failures are recorded as `failed`
 /// statuses for the UI.
 pub async fn autostart(state: &AppState, host_id: HostId) {
@@ -164,5 +233,105 @@ pub async fn autostart(state: &AppState, host_id: HostId) {
                 .forwards
                 .record_failure(rule.id, host_id, rule.spec, &error);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_status(spec: ForwardSpec, state: ForwardState, bound_port: u16) -> ForwardStatus {
+        ForwardStatus {
+            id: ForwardId::new(),
+            host_id: HostId::new(),
+            spec,
+            state,
+            bound_port,
+            active: 0,
+            total: 0,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn derives_browser_url_for_running_local_forwards() {
+        let wildcard = sample_status(
+            ForwardSpec::Local {
+                bind_host: "0.0.0.0".into(),
+                bind_port: 8080,
+                dest_host: "127.0.0.1".into(),
+                dest_port: 80,
+            },
+            ForwardState::Running,
+            8080,
+        );
+        assert_eq!(forward_browser_url(&wildcard).unwrap(), "http://127.0.0.1:8080");
+
+        let https = sample_status(
+            ForwardSpec::Local {
+                bind_host: "127.0.0.1".into(),
+                bind_port: 8443,
+                dest_host: "internal".into(),
+                dest_port: 443,
+            },
+            ForwardState::Running,
+            8443,
+        );
+        assert_eq!(forward_browser_url(&https).unwrap(), "https://127.0.0.1:8443");
+
+        let ipv6 = sample_status(
+            ForwardSpec::Local {
+                bind_host: "::".into(),
+                bind_port: 3000,
+                dest_host: "127.0.0.1".into(),
+                dest_port: 3000,
+            },
+            ForwardState::Running,
+            3000,
+        );
+        assert_eq!(forward_browser_url(&ipv6).unwrap(), "http://[::1]:3000");
+    }
+
+    #[test]
+    fn rejects_non_running_or_non_local_forwards_for_browser_open() {
+        let stopped = sample_status(
+            ForwardSpec::Local {
+                bind_host: "127.0.0.1".into(),
+                bind_port: 8080,
+                dest_host: "127.0.0.1".into(),
+                dest_port: 80,
+            },
+            ForwardState::Stopped,
+            8080,
+        );
+        assert_eq!(forward_browser_url(&stopped).unwrap_err().code, "forward.not_running");
+
+        let dynamic = sample_status(
+            ForwardSpec::Dynamic {
+                bind_host: "127.0.0.1".into(),
+                bind_port: 1080,
+            },
+            ForwardState::Running,
+            1080,
+        );
+        assert_eq!(
+            forward_browser_url(&dynamic).unwrap_err().code,
+            "forward.browser_unsupported"
+        );
+
+        let remote = sample_status(
+            ForwardSpec::Remote {
+                bind_host: "localhost".into(),
+                bind_port: 0,
+                dest_host: "127.0.0.1".into(),
+                dest_port: 3000,
+            },
+            ForwardState::Running,
+            41234,
+        );
+        assert_eq!(
+            forward_browser_url(&remote).unwrap_err().code,
+            "forward.browser_unsupported"
+        );
     }
 }

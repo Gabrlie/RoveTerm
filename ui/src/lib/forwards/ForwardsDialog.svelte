@@ -6,11 +6,14 @@
   import Icon from '../ui/Icon.svelte';
   import IconButton from '../ui/IconButton.svelte';
   import Select from '../ui/Select.svelte';
+  import { writeClipboard } from '../ui/clipboard';
   import { ask } from '../ui/confirm.svelte';
+  import { notify } from '../ui/toast.svelte';
   import {
     forwardCreate,
     forwardDelete,
     forwardList,
+    forwardOpenBrowser,
     forwardStart,
     forwardStop,
     forwardUpdate,
@@ -19,9 +22,11 @@
     type ForwardDraft,
     type ForwardEntry,
     type ForwardSpec,
+    type ForwardStatus,
     type HostEntry,
   } from '../ipc';
   import { errorText, t } from '../i18n';
+  import { canOpenInBrowser, copyableAddress } from './endpoint';
   import { describeSpec, forwardStatuses, isPublicBind } from './forwards.svelte';
 
   interface Props {
@@ -138,6 +143,25 @@
     }
   }
 
+  async function copyEndpoint(rule: ForwardEntry, status: ForwardStatus): Promise<void> {
+    const address = copyableAddress(rule.spec, status);
+    try {
+      await writeClipboard(address);
+      notify(t('forward.copied', { address }), 'success');
+    } catch (caught) {
+      error = errorText(caught);
+    }
+  }
+
+  async function openInBrowser(rule: ForwardEntry): Promise<void> {
+    error = '';
+    try {
+      await forwardOpenBrowser(rule.id);
+    } catch (caught) {
+      error = errorText(caught);
+    }
+  }
+
   async function remove(rule: ForwardEntry): Promise<void> {
     const confirmed = await ask({
       title: t('common.delete'),
@@ -205,6 +229,10 @@
         </div>
         <div class="rule-actions">
           {#if status?.state === 'running'}
+            <IconButton icon="copy" label={t('forward.copyAddress')} small onclick={() => void copyEndpoint(rule, status)} />
+            {#if canOpenInBrowser(rule.spec, status)}
+              <IconButton icon="externalEdit" label={t('forward.openBrowser')} small onclick={() => void openInBrowser(rule)} />
+            {/if}
             <IconButton icon="stop" label={t('forward.stop')} small disabled={busy === rule.id} onclick={() => void stop(rule)} />
           {:else}
             <IconButton icon="play" label={t('forward.start')} small disabled={busy === rule.id} onclick={() => void start(rule)} />

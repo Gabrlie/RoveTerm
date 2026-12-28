@@ -900,6 +900,10 @@ export function forwardStop(id: ForwardId): Promise<boolean> {
   return invoke('forward_stop', { id });
 }
 
+export function forwardOpenBrowser(id: ForwardId): Promise<void> {
+  return invoke('forward_open_browser', { id });
+}
+
 export function onForwardUpdate(handler: (status: ForwardStatus) => void): Promise<UnlistenFn> {
   return listen<ForwardStatus>('forward-update', (event) => handler(event.payload));
 }
