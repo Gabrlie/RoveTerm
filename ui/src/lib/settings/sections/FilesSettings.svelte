@@ -32,6 +32,13 @@
     <span class="form-label">{t('settings.confirmDelete')}</span>
     <Switch label={t('settings.confirmDelete')} checked={files.confirm_delete} onchange={(checked) => void editPrefs((draft) => (draft.files.confirm_delete = checked))} />
   </div>
+  <div class="form-row">
+    <span class="form-label">
+      {t('settings.fastDelete')}
+      <small>{t('settings.fastDeleteHint')}</small>
+    </span>
+    <Switch label={t('settings.fastDelete')} checked={files.fast_delete} onchange={(checked) => void editPrefs((draft) => (draft.files.fast_delete = checked))} />
+  </div>
 </div>
 
 <p class="section-label">{t('settings.group.transfers')}</p>

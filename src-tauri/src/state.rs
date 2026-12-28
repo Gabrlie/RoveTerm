@@ -1,13 +1,14 @@
 //! Services shared by every command.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use rove_fs::{FsSessions, LocalFs, TransferQueue};
+use rove_fs::{FsId, FsSessions, LocalFs, TransferQueue};
 use rove_kernel::{Disposer, Runtime};
 use rove_session::SessionManager;
-use rove_ssh::{Forwards, HostKeyPrompts, SshConnector};
+use rove_ssh::{Forwards, HostKeyPrompts, SshConnection, SshConnector};
 use rove_vault::{LockState, Vault};
 
 use crate::error::CommandError;
@@ -26,6 +27,8 @@ pub struct AppState {
     pub forwards: Arc<Forwards>,
     /// Open file systems (SFTP sessions).
     pub fs_sessions: Arc<FsSessions>,
+    /// Underlying SSH connections associated with open SFTP file system handles.
+    pub fs_connections: Mutex<HashMap<FsId, Arc<SshConnection>>>,
     /// Local copies and watchers for files opened in an external editor.
     pub external_edits: crate::external_edit::ExternalEditManager,
     /// Whether the UI has unsaved in-memory file drafts.
@@ -82,6 +85,7 @@ impl AppState {
             prompts: ctx.require::<HostKeyPrompts>()?,
             forwards: ctx.require::<Forwards>()?,
             fs_sessions: ctx.require::<FsSessions>()?,
+            fs_connections: Mutex::new(HashMap::new()),
             external_edits,
             external_edit_dirty: AtomicBool::new(false),
             transfers: ctx.require::<TransferQueue>()?,

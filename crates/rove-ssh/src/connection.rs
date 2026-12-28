@@ -1049,6 +1049,12 @@ pub(crate) struct ChannelLease {
     connection: Arc<SshConnection>,
 }
 
+impl ChannelLease {
+    pub(crate) fn connection(&self) -> &Arc<SshConnection> {
+        &self.connection
+    }
+}
+
 impl Drop for ChannelLease {
     fn drop(&mut self) {
         let connection = &self.connection;

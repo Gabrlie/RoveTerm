@@ -47,8 +47,8 @@ pub use rove_session::{
     CpuTimes, Disk, KillSignal, NetInterface, PortEntry, PortsNote, ProcessEntry, ProcessSnapshot,
     ServerStats,
 };
-pub use sftp::SftpFs;
-pub use shell_options::ShellOptions;
+pub use sftp::{FastRemoveOutcome, SftpFs, fast_remove};
+pub use shell_options::{ShellOptions, posix_single_quote};
 pub use sshconfig::{
     ImportReport, QuickTarget, SshConfigHost, import_ssh_config, parse_quick_connect,
     parse_ssh_config,

@@ -356,6 +356,7 @@ export interface FilePrefs {
   default_conflict: 'ask' | Conflict;
   show_hidden: boolean;
   confirm_delete: boolean;
+  fast_delete: boolean;
 }
 
 export type CpuDisplay = 'auto' | 'per_core' | 'summary';
@@ -666,8 +667,8 @@ export function sftpRename(id: FsId, path: string, name: string): Promise<string
   return invoke('sftp_rename', { id, path, name });
 }
 
-export function sftpRemove(id: FsId, paths: string[]): Promise<void> {
-  return invoke('sftp_remove', { id, paths });
+export function sftpRemove(id: FsId, paths: string[], fast = false): Promise<void> {
+  return invoke('sftp_remove', { id, paths, fast });
 }
 
 export function sftpClose(id: FsId): Promise<boolean> {

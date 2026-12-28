@@ -221,6 +221,8 @@ pub fn validate_name(name: &str) -> Result<(), FsError> {
 /// Removes `path` and, when it is a directory, everything below it. Symlinks, including links to
 /// directories, are removed themselves; what they point to is never touched.
 pub async fn remove_all(fs: &dyn FileSystem, path: &str) -> Result<(), FsError> {
+    use futures::stream::{self, StreamExt, TryStreamExt};
+
     match fs.lstat(path).await?.kind {
         EntryKind::Dir => {}
         EntryKind::Symlink => return remove_link(fs, path).await,
@@ -228,22 +230,48 @@ pub async fn remove_all(fs: &dyn FileSystem, path: &str) -> Result<(), FsError> 
     }
     // Depth-first with an explicit stack: (path, children already removed). Children are
     // classified by their listing entries, which describe the entries themselves, not link
-    // targets.
+    // targets. Files/symlinks within a directory are deleted with bounded concurrency to avoid
+    // sequential RTT stalls on deep SFTP trees.
+    const CONCURRENCY: usize = 8;
     let mut stack = vec![(path.to_owned(), false)];
     while let Some((dir, expanded)) = stack.pop() {
         if expanded {
-            fs.remove_dir(&dir).await?;
+            match fs.remove_dir(&dir).await {
+                Ok(()) | Err(FsError::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
             continue;
         }
         stack.push((dir.clone(), true));
-        for entry in fs.list(&dir).await? {
+        let entries = match fs.list(&dir).await {
+            Ok(entries) => entries,
+            Err(FsError::NotFound(_)) => continue,
+            Err(error) => return Err(error),
+        };
+        let mut leaves = Vec::new();
+        for entry in entries {
             let child = fs.join(&dir, &entry.name);
             match entry.metadata.kind {
                 EntryKind::Dir => stack.push((child, false)),
-                EntryKind::Symlink => remove_link(fs, &child).await?,
-                _ => fs.remove_file(&child).await?,
+                EntryKind::Symlink => leaves.push((child, true)),
+                _ => leaves.push((child, false)),
             }
         }
+        stream::iter(leaves)
+            .map(|(child, is_link)| async move {
+                let res = if is_link {
+                    remove_link(fs, &child).await
+                } else {
+                    fs.remove_file(&child).await
+                };
+                match res {
+                    Ok(()) | Err(FsError::NotFound(_)) => Ok(()),
+                    Err(error) => Err(error),
+                }
+            })
+            .buffer_unordered(CONCURRENCY)
+            .try_collect::<Vec<()>>()
+            .await?;
     }
     Ok(())
 }

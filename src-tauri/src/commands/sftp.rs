@@ -82,7 +82,11 @@ pub async fn sftp_open(
     .await?;
     let home = sftp.home().await?;
     let label = sftp.label();
+    let connection = Arc::clone(sftp.connection());
     let id = state.fs_sessions.insert(Arc::new(sftp));
+    if let Ok(mut map) = state.fs_connections.lock() {
+        map.insert(id, connection);
+    }
     Ok(SftpOpened { id, label, home })
 }
 
@@ -166,23 +170,43 @@ pub async fn sftp_rename(
     Ok(to)
 }
 
-/// Deletes files and directory trees. Stops at the first failure.
+/// Deletes files and directory trees. When `fast` is enabled and the session is backed by an SSH
+/// connection, tries `rm -rf --` first and falls back to SFTP removal if shell exec is unavailable.
 #[tauri::command]
 pub async fn sftp_remove(
     state: State<'_, AppState>,
     id: String,
     paths: Vec<String>,
+    fast: Option<bool>,
 ) -> Result<(), CommandError> {
-    let fs = state.fs_sessions.get(fs_id(&id)?)?;
+    let fsid = fs_id(&id)?;
+    let fs = state.fs_sessions.get(fsid)?;
     check_count(&paths)?;
     for path in &paths {
         let path = remote_path(path)?;
-        if fs.parent(path).is_none() {
+        if fs.parent(path).is_none() || path.split('/').any(|seg| seg == "..") {
             return Err(CommandError::new(
                 "input.invalid",
-                "refusing to delete the root directory",
+                "refusing to delete the root directory or parent traversal path",
             ));
         }
+    }
+    if fast.unwrap_or(false) {
+        let connection = state
+            .fs_connections
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&fsid).cloned());
+        if let Some(connection) = connection {
+            match rove_ssh::fast_remove(&connection, &paths).await? {
+                rove_ssh::FastRemoveOutcome::Removed => return Ok(()),
+                rove_ssh::FastRemoveOutcome::ExecUnavailable => {
+                    tracing::info!("SSH fast remove unavailable on remote server; falling back to SFTP");
+                }
+            }
+        }
+    }
+    for path in &paths {
         remove_all(fs.as_ref(), path).await?;
     }
     Ok(())
@@ -192,13 +216,23 @@ pub async fn sftp_remove(
 #[tauri::command]
 pub fn sftp_retain(state: State<'_, AppState>, id: FsId) -> Result<FsId, CommandError> {
     let fs = state.fs_sessions.get(id)?;
-    Ok(state.fs_sessions.insert(fs))
+    let retained = state.fs_sessions.insert(fs);
+    if let Ok(mut map) = state.fs_connections.lock() {
+        if let Some(connection) = map.get(&id).cloned() {
+            map.insert(retained, connection);
+        }
+    }
+    Ok(retained)
 }
 
 /// Releases this handle. Transfers and editor drafts keep their own references.
 #[tauri::command]
 pub fn sftp_close(state: State<'_, AppState>, id: String) -> Result<bool, CommandError> {
-    Ok(state.fs_sessions.remove(fs_id(&id)?))
+    let fsid = fs_id(&id)?;
+    if let Ok(mut map) = state.fs_connections.lock() {
+        map.remove(&fsid);
+    }
+    Ok(state.fs_sessions.remove(fsid))
 }
 
 fn enqueue_all(

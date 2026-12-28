@@ -576,6 +576,8 @@ pub struct FilePrefs {
     pub show_hidden: bool,
     /// Asks before deleting.
     pub confirm_delete: bool,
+    /// Prefers SSH `rm -rf` for deleting remote directories, falling back to SFTP if unavailable.
+    pub fast_delete: bool,
 }
 
 impl Default for FilePrefs {
@@ -584,6 +586,7 @@ impl Default for FilePrefs {
             default_conflict: ConflictChoice::Ask,
             show_hidden: false,
             confirm_delete: true,
+            fast_delete: false,
         }
     }
 }

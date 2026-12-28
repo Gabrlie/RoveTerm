@@ -118,7 +118,8 @@ impl TerminalEncoder {
     }
 }
 
-fn posix_single_quote(s: &str) -> String {
+/// Quotes `s` as a single POSIX shell word.
+pub fn posix_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 

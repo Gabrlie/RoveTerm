@@ -5024,6 +5024,7 @@ name = "rove-fs"
 version = "0.3.2"
 dependencies = [
  "async-trait",
+ "futures",
  "parking_lot",
  "rove-kernel",
  "serde",

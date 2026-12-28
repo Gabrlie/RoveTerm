@@ -21,7 +21,7 @@ const DEFAULTS: Preferences = {
     right_click: 'menu',
     bell: 'visual',
   },
-  files: { default_conflict: 'ask', show_hidden: false, confirm_delete: true },
+  files: { default_conflict: 'ask', show_hidden: false, confirm_delete: true, fast_delete: false },
   status: {
     interval_secs: 3,
     show_system: true,

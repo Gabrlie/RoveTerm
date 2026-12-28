@@ -1,18 +1,24 @@
 //! SFTP as a [`FileSystem`], on a channel of a shared [`SshConnection`](crate::SshConnection).
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use async_trait::async_trait;
 use rove_fs::{DirEntry, EntryKind, FileSystem, FsError, FsReader, FsWriter, Metadata};
 use russh_sftp::client::SftpSession;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
+use tokio_util::sync::CancellationToken;
 
-use crate::connection::ChannelLease;
+use crate::connection::{ChannelLease, SshConnection};
+use crate::shell_options::posix_single_quote;
+use crate::SshError;
 
 /// An SFTP session. Keeps its connection open until dropped.
 pub struct SftpFs {
     session: SftpSession,
     label: String,
-    _lease: ChannelLease,
+    lease: ChannelLease,
 }
 
 impl SftpFs {
@@ -20,9 +26,122 @@ impl SftpFs {
         Self {
             session,
             label,
-            _lease: lease,
+            lease,
         }
     }
+
+    /// Underlying pooled SSH connection backing this SFTP session.
+    pub fn connection(&self) -> &Arc<SshConnection> {
+        self.lease.connection()
+    }
+}
+
+/// Outcome of attempting fast removal via SSH `rm -rf`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastRemoveOutcome {
+    /// All target paths were removed via SSH exec.
+    Removed,
+    /// The remote server refused shell exec or does not provide `rm`; caller should fall back to SFTP.
+    ExecUnavailable,
+}
+
+const FAST_REMOVE_BATCH_BYTES: usize = 16 * 1024;
+const FAST_REMOVE_TIMEOUT: Duration = Duration::from_secs(300);
+
+fn validate_fast_remove_path(path: &str) -> Result<&str, SshError> {
+    if !path.starts_with('/') || path.contains('\0') {
+        return Err(SshError::Protocol(format!(
+            "invalid remote path for fast remove: {path:?}"
+        )));
+    }
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(SshError::Protocol(
+            "refusing to delete the root directory".into(),
+        ));
+    }
+    if path.split('/').any(|segment| segment == "..") {
+        return Err(SshError::Protocol(format!(
+            "refusing to delete path with parent traversal: {path:?}"
+        )));
+    }
+    Ok(path)
+}
+
+fn build_fast_remove_commands(paths: &[String]) -> Result<Vec<String>, SshError> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut commands = Vec::new();
+    let mut current = String::from("rm -rf --");
+    for path in paths {
+        let valid = validate_fast_remove_path(path)?;
+        let quoted = posix_single_quote(valid);
+        if current.len() > "rm -rf --".len()
+            && current.len() + 1 + quoted.len() > FAST_REMOVE_BATCH_BYTES
+        {
+            commands.push(current);
+            current = String::from("rm -rf --");
+        }
+        current.push(' ');
+        current.push_str(&quoted);
+    }
+    if current.len() > "rm -rf --".len() {
+        commands.push(current);
+    }
+    Ok(commands)
+}
+
+fn is_exec_unavailable(code: Option<i32>, stderr: &str) -> bool {
+    if matches!(code, Some(126 | 127)) {
+        return true;
+    }
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("command not found")
+        || lower.contains("not allowed")
+        || lower.contains("sftp only")
+        || lower.contains("sftp-only")
+        || lower.contains("subsystem")
+}
+
+/// Removes remote paths using `rm -rf --` over the shared SSH connection.
+/// Returns [`FastRemoveOutcome::ExecUnavailable`] when shell exec is unavailable so callers can
+/// seamlessly fall back to SFTP traversal.
+pub async fn fast_remove(
+    connection: &Arc<SshConnection>,
+    paths: &[String],
+) -> Result<FastRemoveOutcome, SshError> {
+    let commands = build_fast_remove_commands(paths)?;
+    for command in commands {
+        let output = match connection
+            .exec_controlled(
+                &command,
+                8192,
+                CancellationToken::new(),
+                Some(FAST_REMOVE_TIMEOUT),
+            )
+            .await
+        {
+            Ok(output) => output,
+            Err(SshError::Channel(_)) => return Ok(FastRemoveOutcome::ExecUnavailable),
+            Err(error) => return Err(error),
+        };
+        if output.code == Some(0) {
+            continue;
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if is_exec_unavailable(output.code, &stderr) {
+            return Ok(FastRemoveOutcome::ExecUnavailable);
+        }
+        let detail = stderr.trim();
+        let message = if detail.is_empty() {
+            format!("rm failed with exit code {:?}", output.code)
+        } else {
+            detail.to_owned()
+        };
+        return Err(SshError::Protocol(message));
+    }
+    Ok(FastRemoveOutcome::Removed)
 }
 
 fn fs_error(error: SftpError, path: &str) -> FsError {
@@ -190,5 +309,40 @@ impl FileSystem for SftpFs {
             return Err(fs_error(error, path));
         }
         Ok(Box::new(file))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_remove_validates_and_quotes_paths() {
+        for bad in ["", "/", "///", "relative/dir", "/tmp/../etc", "/tmp/a\0b"] {
+            assert!(
+                build_fast_remove_commands(&[bad.to_owned()]).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+        let cmds = build_fast_remove_commands(&[
+            "/tmp/my dir".into(),
+            "/tmp/it's $HOME `id`".into(),
+        ])
+        .unwrap();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(
+            cmds[0],
+            "rm -rf -- '/tmp/my dir' '/tmp/it'\\''s $HOME `id`'"
+        );
+    }
+
+    #[test]
+    fn fast_remove_batches_large_path_lists() {
+        let paths: Vec<String> = (0..300)
+            .map(|i| format!("/tmp/very-long-directory-name-segment-{i:04}/subpath-item-{i:04}/leaf-node-data"))
+            .collect();
+        let cmds = build_fast_remove_commands(&paths).unwrap();
+        assert!(cmds.len() >= 2);
+        assert!(cmds.iter().all(|c| c.starts_with("rm -rf -- ")));
     }
 }

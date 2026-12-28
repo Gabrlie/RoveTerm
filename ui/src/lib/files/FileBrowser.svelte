@@ -64,7 +64,7 @@
   type Pending =
     | { kind: 'mkdir' }
     | { kind: 'rename'; entry: DirEntry }
-    | { kind: 'delete'; names: string[] }
+    | { kind: 'delete'; names: string[]; hasDir: boolean }
     | { kind: 'conflict'; fs: FsId; paths: string[]; dir: string; clashes: string[]; stagedPaths: string[] }
     | { kind: 'downloadConflict'; fs: FsId; paths: string[]; dir: string | null; clashes: string[] };
 
@@ -85,6 +85,8 @@
   const showHidden = $derived(prefs.value.files.show_hidden);
   let dropping = $state(false);
   let pending = $state<Pending | null>(null);
+  let pendingBusy = $state(false);
+  let deleteFast = $state(false);
   let nameInput = $state('');
   let root: HTMLDivElement;
   let list = $state<HTMLDivElement>();
@@ -511,8 +513,10 @@
   }
 
   function askDelete(): void {
-    if (selection.length === 0) return;
-    const request: Pending = { kind: 'delete', names: selection.map((entry) => entry.name) };
+    if (selection.length === 0 || pendingBusy) return;
+    const hasDir = selection.some((entry) => entry.kind === 'dir');
+    const request: Pending = { kind: 'delete', names: selection.map((entry) => entry.name), hasDir };
+    deleteFast = hasDir && prefs.value.files.fast_delete;
     if (prefs.value.files.confirm_delete) {
       cancelPending();
       pending = request;
@@ -524,8 +528,9 @@
   /** Carries out `action` (the open dialog's by default). */
   async function confirmPending(event?: SubmitEvent, action: Pending | null = pending): Promise<void> {
     event?.preventDefault();
-    if (!fsId || !action) return;
+    if (!fsId || !action || pendingBusy) return;
     const name = nameInput.trim();
+    pendingBusy = true;
     try {
       if (action.kind === 'mkdir') {
         if (!name) return;
@@ -539,14 +544,22 @@
         await sftpRename(fsId, joinPath(cwd, action.entry.name), name);
         selected = new Set([name]);
       } else if (action.kind === 'delete') {
-        await sftpRemove(fsId, action.names.map((entry) => joinPath(cwd, entry)));
+        status = { error: false, text: t('files.deleting') };
+        await sftpRemove(
+          fsId,
+          action.names.map((entry) => joinPath(cwd, entry)),
+          action.hasDir && deleteFast,
+        );
         selected = new Set();
+        status = null;
       }
       if (pending === action) pending = null;
       await refresh();
     } catch (error) {
       if (pending === action) pending = null;
       fail(error);
+    } finally {
+      pendingBusy = false;
     }
   }
 
@@ -891,11 +904,19 @@
     {/snippet}
   </Dialog>
 {:else if pending?.kind === 'delete'}
-  <Dialog title={t('files.deleteTitle')} onclose={() => (pending = null)} width={400}>
+  <Dialog title={t('files.deleteTitle')} onclose={() => { if (!pendingBusy) pending = null; }} width={400}>
     <p class="message">{t('files.deleteConfirm', { count: pending.names.length, names: pending.names.slice(0, 5).join(', ') })}</p>
+    {#if pending.hasDir}
+      <label class="delete-option">
+        <input type="checkbox" bind:checked={deleteFast} disabled={pendingBusy} />
+        <span>{t('files.fastDeleteOption')}</span>
+      </label>
+    {/if}
     {#snippet actions()}
-      <button type="button" class="secondary" onclick={() => (pending = null)}>{t('common.cancel')}</button>
-      <button type="button" class="primary danger" onclick={() => void confirmPending()}>{t('common.delete')}</button>
+      <button type="button" class="secondary" disabled={pendingBusy} onclick={() => (pending = null)}>{t('common.cancel')}</button>
+      <button type="button" class="primary danger" disabled={pendingBusy} onclick={() => void confirmPending()}>
+        {pendingBusy ? t('files.deleting') : t('common.delete')}
+      </button>
     {/snippet}
   </Dialog>
 {:else if pending?.kind === 'conflict'}
@@ -1238,6 +1259,15 @@
   }
   .status.error {
     color: var(--danger);
+  }
+  .delete-option {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    margin-top: var(--space-3);
+    font-size: var(--text-footnote);
+    color: var(--fg-secondary);
+    cursor: pointer;
   }
   .drop-hint {
     position: absolute;
