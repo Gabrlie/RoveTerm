@@ -17,7 +17,8 @@
 
   let { hostScope, hostLabel, onclose }: Props = $props();
 
-  let tab = $state<'host' | 'global'>(hostScope ? 'host' : 'global');
+  let chosenTab = $state<'host' | 'global' | null>(null);
+  const tab = $derived<'host' | 'global'>(chosenTab ?? (hostScope ? 'host' : 'global'));
   let hostText = $state('');
   let globalText = $state('');
   let loading = $state(true);
@@ -92,10 +93,10 @@
 <Dialog presentation="page" title={t('ai.memory.title')} {onclose} width={560}>
   {#if hostScope}
     <div class="segmented" role="tablist" aria-label={t('ai.memory.title')}>
-      <button type="button" role="tab" aria-selected={tab === 'host'} class:active={tab === 'host'} onclick={() => (tab = 'host')}>
+      <button type="button" role="tab" aria-selected={tab === 'host'} class:active={tab === 'host'} onclick={() => (chosenTab = 'host')}>
         {t('ai.memory.hostTab', { host: hostLabel })}
       </button>
-      <button type="button" role="tab" aria-selected={tab === 'global'} class:active={tab === 'global'} onclick={() => (tab = 'global')}>
+      <button type="button" role="tab" aria-selected={tab === 'global'} class:active={tab === 'global'} onclick={() => (chosenTab = 'global')}>
         {t('ai.memory.globalTab')}
       </button>
     </div>

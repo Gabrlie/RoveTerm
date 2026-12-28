@@ -219,10 +219,10 @@ pub async fn sftp_remove(
 pub fn sftp_retain(state: State<'_, AppState>, id: FsId) -> Result<FsId, CommandError> {
     let fs = state.fs_sessions.get(id)?;
     let retained = state.fs_sessions.insert(fs);
-    if let Ok(mut map) = state.fs_connections.lock() {
-        if let Some(connection) = map.get(&id).cloned() {
-            map.insert(retained, connection);
-        }
+    if let Ok(mut map) = state.fs_connections.lock()
+        && let Some(connection) = map.get(&id).cloned()
+    {
+        map.insert(retained, connection);
     }
     Ok(retained)
 }

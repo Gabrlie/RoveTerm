@@ -167,10 +167,10 @@ fn parse(text: &str) -> Option<ServerStats> {
             wrapped_fs = Some(fields[0]);
             continue;
         }
-        if let Some(prev_fs) = wrapped_fs.take() {
-            if fields[0].parse::<u64>().is_ok() {
-                fields.insert(0, prev_fs);
-            }
+        if let Some(prev_fs) = wrapped_fs.take()
+            && fields[0].parse::<u64>().is_ok()
+        {
+            fields.insert(0, prev_fs);
         }
         let [filesystem, blocks, used, _available, _capacity, mount @ ..] = fields.as_slice()
         else {

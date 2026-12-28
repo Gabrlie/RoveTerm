@@ -491,7 +491,7 @@ impl AsyncWrite for SftpWriter {
                 "sftp writer already closed",
             )));
         }
-        if let Poll::Pending = self.poll_in_flight(cx)? {
+        if self.poll_in_flight(cx)?.is_pending() {
             return Poll::Pending;
         }
         if buf.is_empty() {

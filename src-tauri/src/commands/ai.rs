@@ -2069,10 +2069,10 @@ fn summarize_host_history(
             section
         };
 
-        if let Some(ref q) = query_lower {
-            if !block.to_ascii_lowercase().contains(q) {
-                continue;
-            }
+        if let Some(ref q) = query_lower
+            && !block.to_ascii_lowercase().contains(q)
+        {
+            continue;
         }
         if out.len() + block.len() > max_bytes {
             break;

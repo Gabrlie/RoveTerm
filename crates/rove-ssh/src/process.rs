@@ -216,11 +216,12 @@ fn parse_busybox_row(columns: &[&str], mut rest: &str) -> Option<ProcessEntry> {
                 let mut state = value.to_owned();
                 // OpenWrt BusyBox `ps w` can separate nice modifiers with a space (e.g. `S <`, `S N`).
                 let mut peek = rest;
-                if let Some(extra) = take_field(&mut peek) {
-                    if matches!(extra, "<" | "N") && !peek.trim_start().is_empty() {
-                        state.push_str(extra);
-                        rest = peek;
-                    }
+                if let Some(extra) = take_field(&mut peek)
+                    && matches!(extra, "<" | "N")
+                    && !peek.trim_start().is_empty()
+                {
+                    state.push_str(extra);
+                    rest = peek;
                 }
                 process.state = state;
             }
