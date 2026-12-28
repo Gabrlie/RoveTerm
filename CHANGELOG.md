@@ -5,6 +5,26 @@ This file documents notable changes to RoveTerm in both Simplified Chinese and E
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-28
+
+### 中文更新日志
+
+- **AI 智能体运行中步间引导（Steer）与排队消息（Queue）**：新增双队列输入机制与可配置的「运行中默认发送方式」（默认排队，可在「设置 → AI」或输入框胶囊处切换为默认引导；按 `Ctrl/⌘+Enter` 临时使用另一种方式）。内置助手在流式输出与安全步间即时响应引导，跳过批次内未启动工具并保持 `tool_call`/`tool_result` 成对，绝不强杀已执行中的远端操作；外部 ACP 智能体支持回合后队列并在引导时先取消当前回合再立即续发；输入卡片上方提供待发队列条（提升为引导、放回编辑、移除、空闲立即发送与 `Esc` 撤回编辑），硬停止仅中止当前回合而保留待发队列，所有注入消息完整写入审计日志。
+- **AI 智能体跨会话操作历史检索与独立记忆**：修复长对话恢复时忽略 `ai/compacted` 压缩摘要的问题；新增基于审计日志的按主机只读历史检索工具（`recent_history`）与系统提示词最近会话索引（自动跳过已删除对话并遮蔽敏感读取正文）；凭据库升级至 schema v12 新增与手工「主机备注」解耦的 `agent_memory`（支持主机/本机/全局作用域、随主机删除级联清理、内置密钥与密码模式拦截），配套 `read_memory`/`save_memory` 工具与 AI 面板「AI 记忆」查看/编辑/清空弹窗。
+- **SFTP 文件夹传输稳定性修复、流式压缩传输与可选 SHA-256 校验**：重做 SFTP 底层读通道以消除小文件并发越界读风暴与目录句柄泄漏，传输队列新增扫描/传输/校验/解压阶段状态、4 路目录并发扫描与防环保护、目录内 4 路并发文件拷贝及独立 SFTP 传输通道，彻底解决文件夹下载卡在 `0 B / 0 B` 与阻塞文件浏览的问题；新增双向 `.tar.gz` 流式压缩传输（零远端额外磁盘占用、内置 tar-slip 与软链接逃逸防护、无 `tar` 自动回退普通 SFTP）及可选 SHA-256 自动校验（均在「设置 → 文件」中默认关闭）。
+- **文件目录删除竞态修复与可选 SSH 快速删除**：为文件浏览器删除确认增加防重入锁与进行中状态，优化目录内有界并发递归删除并对并发 `NotFound` 幂等，消除重复点击导致的目录删除无响应与报错；新增基于共享 SSH 连接的 `rm -rf` 快速删除选项（严格校验绝对路径并拒绝对 `/` 与 `..` 的操作，远端禁 `exec` 时自动回退 SFTP），在删除含目录项的确认框及「设置 → 文件」中按需开启。
+- **OpenWrt / Kwrt 服务器状态、进程与端口监控适配**：状态与进程采集兼容缺少 `nproc`/`hostname`/`tail +N` 与 GNU `sort` 参数的 BusyBox 环境，保留挂载于根目录的 `overlay` 存储，支持 `df -k` 折行合并、`MemAvailable` 估算、带空格 `STAT` 状态列、`netstat -tunl` 监听端口回退及 `/etc/openwrt_release` 识别与 Kwrt 图标映射。
+- **端口转发说明重构、快捷复制与浏览器打开，及发布流水线完整性校验**：以场景导向重构 `-L`/`-R`/`-D` 转发类型与字段说明文案消除方向歧义；为运行中的转发规则新增一键复制地址（含动态转发 `socks5://` 与远程转发实际端口）及本地转发浏览器快捷打开；发布流水线在上传前逐平台校验构建成功与签名产物完整性。
+
+### English Changelog
+
+- **AI Agent Mid-Turn Steering & Queued Follow-Up Messages**: Added a dual-queue prompt inbox with a configurable default busy submit mode (**Queue** by default, switchable to **Steer** in **Settings → AI** or the composer pill, with `Ctrl/⌘+Enter` triggering the alternate mode). The built-in assistant reacts to steering during streaming or at safe step boundaries—skipping remaining unstarted tools in a batch while keeping `tool_call`/`tool_result` paired and never killing in-flight remote mutations—and drains queued follow-ups in FIFO order after `end_turn`. External ACP agents support post-turn queues and degrade steering to `session/cancel` followed immediately by the steering prompt. Added a composer queue bar (promote to steer, edit back to draft, remove, send when idle, `Esc` recall), preserved queued prompts on hard stop, and logged all injected prompts to the audit journal.
+- **Cross-Session AI Operation History & Dedicated Agent Memory**: Fixed resumed long-conversation transcripts dropping `ai/compacted` summaries; added read-only per-host `recent_history` journal search and a compact recent-session index in the system prompt (skipping deleted sessions and redacting protected secret-read entries); upgraded the vault to schema v12 with an `agent_memory` store separate from manual host notes (host/local/global scopes, cascade delete with hosts, built-in secret-pattern blocking), paired with `read_memory`/`save_memory` tools and an **AI Memory** viewer/editor dialog in the AI panel.
+- **SFTP Folder Download Fix, Streaming `.tar.gz` Transfer & Optional SHA-256 Verification**: Reworked `SftpFs` on `RawSftpSession` to eliminate small-file concurrent EOF read storms and directory-handle leaks, added `TransferPhase` (`scanning`/`transferring`/`verifying`/`extracting`), bounded 4-way concurrent directory scanning with symlink cycle protection, 4-way per-folder file concurrency, and dedicated transfer SFTP channels so folder downloads no longer stall at `0 B / 0 B` or block browsing. Added opt-in streaming `.tar.gz` folder upload/download (zero extra remote disk space, strict tar-slip and escaping-symlink guards, automatic SFTP fallback when `tar`/exec is unavailable) and opt-in automatic SHA-256 verification in **Settings → Files**.
+- **Directory Delete Race Fix & Optional SSH Fast Delete**: Added re-entrancy locking and in-progress state to file delete confirmation dialogs, bounded concurrent recursive deletion with idempotent `NotFound` handling, and an opt-in SSH `rm -rf` fast-delete path (validating absolute paths, blocking `/` and `..`, and falling back to SFTP when remote exec is disabled) available in directory delete dialogs and **Settings → Files**.
+- **OpenWrt / Kwrt Server Status, Process & Port Monitoring**: Adapted remote monitoring and process collection for BusyBox environments lacking `nproc`, `hostname`, `tail +N`, or GNU `sort` flags, preserving root-mounted `overlay` storage, merging wrapped `df -k` lines, estimating `MemAvailable`, parsing spaced `STAT` columns, falling back to `netstat -tunl` for listening sockets, and recognizing `/etc/openwrt_release` and Kwrt OS icons.
+- **Clearer Port-Forwarding Copy, One-Click Copy/Open & Release Completeness Gate**: Rewrote `-L`/`-R`/`-D` port-forwarding descriptions and field labels around real-world direction, added one-click endpoint copy (`socks5://` for dynamic and live remote ports) plus backend-validated browser open for running local forwards, and enforced per-platform artifact completeness checks before publishing releases.
+
 ## [0.3.2] - 2026-12-15
 
 ### 中文更新日志
