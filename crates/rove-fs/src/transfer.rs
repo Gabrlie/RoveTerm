@@ -1,12 +1,13 @@
 //! Copies files and directory trees between two [`FileSystem`]s with bounded concurrency, progress
 //! events and cancellation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures::stream::{self, StreamExt, TryStreamExt};
 use parking_lot::Mutex;
 use rove_kernel::{Event, EventBus};
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,7 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::{EntryKind, FileSystem, FsError};
+use crate::{EntryKind, FileSystem, FsError, Metadata};
 
 /// `[plugin.fs]` configuration.
 #[derive(Debug, Clone, Deserialize)]
@@ -120,6 +121,24 @@ pub enum TransferState {
     Cancelled,
 }
 
+/// Finer-grained stage reported while a transfer runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferPhase {
+    /// Waiting for a transfer slot.
+    Queued,
+    /// Walking a directory tree to discover files and sizes.
+    Scanning,
+    /// Copying file or archive bytes.
+    Transferring,
+    /// Verifying SHA-256 digest before finalizing.
+    Verifying,
+    /// Extracting an archive into the destination.
+    Extracting,
+    /// Finished (done, failed, or cancelled).
+    Done,
+}
+
 impl TransferState {
     /// Returns `true` for states that no longer change.
     pub fn is_final(self) -> bool {
@@ -147,13 +166,15 @@ pub struct TransferUpdate {
     pub dst_path: String,
     /// Current state.
     pub state: TransferState,
+    /// Current stage within the lifecycle.
+    pub phase: TransferPhase,
     /// Bytes copied so far.
     pub bytes_done: u64,
-    /// Bytes to copy; known once the source tree is scanned.
+    /// Bytes to copy; updated incrementally while scanning directories.
     pub bytes_total: u64,
     /// Files copied so far.
     pub files_done: u64,
-    /// Files to copy.
+    /// Files to copy; updated incrementally while scanning directories.
     pub files_total: u64,
     /// The destination existed and [`Conflict::Skip`] applied.
     pub skipped: bool,
@@ -245,6 +266,7 @@ impl TransferQueue {
             dst_label: request.dst.label(),
             dst_path: String::new(),
             state: TransferState::Queued,
+            phase: TransferPhase::Queued,
             bytes_done: 0,
             bytes_total: 0,
             files_done: 0,
@@ -261,12 +283,14 @@ impl TransferQueue {
             },
         );
         self.events.emit(&update);
-        let mut runner = Runner {
+        let progress = Arc::new(ProgressSink::new(
             update,
-            jobs: self.jobs.clone(),
-            events: self.events.clone(),
-            interval: Duration::from_millis(self.config.progress_interval_ms),
-            last_emit: Instant::now(),
+            self.jobs.clone(),
+            self.events.clone(),
+            Duration::from_millis(self.config.progress_interval_ms),
+        ));
+        let mut runner = Runner {
+            progress,
             buffer: self.config.buffer_kib * 1024,
             cancel,
             reserved: self.reserved.clone(),
@@ -279,7 +303,7 @@ impl TransferQueue {
             };
             let result = match permit {
                 Some(_permit) => {
-                    runner.set_state(TransferState::Running);
+                    runner.set_state(TransferState::Running, TransferPhase::Scanning);
                     runner.run(&request).await
                 }
                 None => Err(FsError::Cancelled),
@@ -378,52 +402,114 @@ fn numbered(name: &str, n: u32) -> String {
     }
 }
 
-enum Step {
-    Dir(String),
-    File { src: String, dst: String, size: u64 },
+const SCAN_CONCURRENCY: usize = 4;
+const FILE_CONCURRENCY: usize = 4;
+const MAX_SCAN_DEPTH: usize = 128;
+
+struct FileStep {
+    src: String,
+    dst: String,
+    size: u64,
 }
 
-struct Runner {
+struct Plan {
+    dirs: Vec<String>,
+    files: Vec<FileStep>,
+}
+
+struct ProgressInner {
     update: TransferUpdate,
+    last_emit: Instant,
+}
+
+struct ProgressSink {
+    inner: Mutex<ProgressInner>,
     jobs: Jobs,
     events: EventBus,
     interval: Duration,
-    last_emit: Instant,
+}
+
+impl ProgressSink {
+    fn new(update: TransferUpdate, jobs: Jobs, events: EventBus, interval: Duration) -> Self {
+        Self {
+            inner: Mutex::new(ProgressInner {
+                update,
+                last_emit: Instant::now(),
+            }),
+            jobs,
+            events,
+            interval,
+        }
+    }
+
+    fn id(&self) -> TransferId {
+        self.inner.lock().update.id
+    }
+
+    fn name(&self) -> String {
+        self.inner.lock().update.name.clone()
+    }
+
+    fn publish_now(&self, mutate: impl FnOnce(&mut TransferUpdate)) {
+        let snapshot = {
+            let mut guard = self.inner.lock();
+            mutate(&mut guard.update);
+            guard.last_emit = Instant::now();
+            guard.update.clone()
+        };
+        if let Some(job) = self.jobs.lock().get_mut(&snapshot.id) {
+            job.update = snapshot.clone();
+        }
+        self.events.emit(&snapshot);
+    }
+
+    fn update_throttled(&self, mutate: impl FnOnce(&mut TransferUpdate)) {
+        let maybe_snapshot = {
+            let mut guard = self.inner.lock();
+            mutate(&mut guard.update);
+            if guard.last_emit.elapsed() >= self.interval {
+                guard.last_emit = Instant::now();
+                Some(guard.update.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(snapshot) = maybe_snapshot {
+            if let Some(job) = self.jobs.lock().get_mut(&snapshot.id) {
+                job.update = snapshot.clone();
+            }
+            self.events.emit(&snapshot);
+        }
+    }
+}
+
+struct Runner {
+    progress: Arc<ProgressSink>,
     buffer: usize,
     cancel: CancellationToken,
     reserved: Reserved,
 }
 
 impl Runner {
-    fn publish(&mut self) {
-        self.last_emit = Instant::now();
-        if let Some(job) = self.jobs.lock().get_mut(&self.update.id) {
-            job.update = self.update.clone();
-        }
-        self.events.emit(&self.update);
-    }
-
-    fn set_state(&mut self, state: TransferState) {
-        self.update.state = state;
-        self.publish();
-    }
-
-    fn progress(&mut self) {
-        if self.last_emit.elapsed() >= self.interval {
-            self.publish();
-        }
+    fn set_state(&mut self, state: TransferState, phase: TransferPhase) {
+        self.progress.publish_now(|update| {
+            update.state = state;
+            update.phase = phase;
+        });
     }
 
     fn finish(&mut self, result: Result<(), FsError>) {
-        self.update.state = match result {
-            Ok(()) => TransferState::Done,
-            Err(FsError::Cancelled) => TransferState::Cancelled,
-            Err(error) => {
-                self.update.error = Some(error);
-                TransferState::Failed
-            }
-        };
-        self.publish();
+        self.progress.publish_now(|update| {
+            update.phase = TransferPhase::Done;
+            update.state = match result {
+                Ok(()) => TransferState::Done,
+                Err(FsError::Cancelled) => TransferState::Cancelled,
+                Err(error) => {
+                    update.error = Some(error);
+                    TransferState::Failed
+                }
+            };
+        });
     }
 
     fn check(&self) -> Result<(), FsError> {
@@ -469,8 +555,8 @@ impl Runner {
         src_kind: EntryKind,
     ) -> Result<Option<(String, Reservation)>, FsError> {
         let dst = request.dst.as_ref();
-        let name = &self.update.name;
-        let path = child_path(dst, &request.dst_dir, name)?;
+        let name = self.progress.name();
+        let path = child_path(dst, &request.dst_dir, &name)?;
         let existing = match dst.stat(&path).await {
             Ok(metadata) => Some(metadata.kind),
             Err(FsError::NotFound(_)) => None,
@@ -485,14 +571,14 @@ impl Runner {
                     Some(reservation) => Ok(Some((path, reservation))),
                     // Another transfer is writing this name right now.
                     None if request.conflict == Conflict::Rename => {
-                        self.renamed(request, name).await
+                        self.renamed(request, &name).await
                     }
                     None if request.conflict == Conflict::Skip => Ok(None),
                     None => Err(FsError::AlreadyExists(path)),
                 }
             }
             (Some(_), Conflict::Skip) => Ok(None),
-            (Some(_), Conflict::Rename) => self.renamed(request, name).await,
+            (Some(_), Conflict::Rename) => self.renamed(request, &name).await,
         }
     }
 
@@ -515,173 +601,288 @@ impl Runner {
         Err(FsError::AlreadyExists(dst.join(&request.dst_dir, name)))
     }
 
-    /// Expands the source into directory and file steps, parents before children.
+    /// Expands the source into directory and file steps, parents before children, with bounded
+    /// concurrent directory listing, depth cycle guard, live scan progress, and cancellation.
     async fn plan(
         &mut self,
         request: &TransferRequest,
+        top: Metadata,
         dst_path: &str,
-    ) -> Result<Vec<Step>, FsError> {
-        let src = request.src.as_ref();
+    ) -> Result<Plan, FsError> {
+        let src = request.src.clone();
         let dst = request.dst.as_ref();
-        let top = src.stat(&request.src_path).await?;
         if top.kind != EntryKind::Dir {
-            return Ok(vec![Step::File {
-                src: request.src_path.clone(),
-                dst: dst_path.to_owned(),
-                size: top.size,
-            }]);
+            self.progress.publish_now(|update| {
+                update.files_total = 1;
+                update.bytes_total = top.size;
+            });
+            return Ok(Plan {
+                dirs: Vec::new(),
+                files: vec![FileStep {
+                    src: request.src_path.clone(),
+                    dst: dst_path.to_owned(),
+                    size: top.size,
+                }],
+            });
         }
-        let mut steps = vec![Step::Dir(dst_path.to_owned())];
-        let mut pending = vec![(request.src_path.clone(), dst_path.to_owned())];
-        while let Some((src_dir, dst_dir)) = pending.pop() {
+        let mut dirs = vec![dst_path.to_owned()];
+        let mut files = Vec::new();
+        let mut pending = VecDeque::from([(request.src_path.clone(), dst_path.to_owned(), 0usize)]);
+        let cancel = self.cancel.clone();
+
+        while !pending.is_empty() {
             self.check()?;
-            for entry in src.list(&src_dir).await? {
-                // Names come from the source (possibly a remote server) and must stay one
-                // component below the destination directory.
-                let dst_child = child_path(dst, &dst_dir, &entry.name)?;
-                let src_child = src.join(&src_dir, &entry.name);
-                let metadata = match entry.metadata.kind {
-                    // Follow links to files; linked directories are skipped to avoid cycles.
-                    EntryKind::Symlink => match src.stat(&src_child).await {
-                        Ok(target) if target.kind == EntryKind::File => target,
-                        _ => continue,
-                    },
-                    EntryKind::Other => continue,
-                    _ => entry.metadata,
+            let mut wave = Vec::with_capacity(SCAN_CONCURRENCY);
+            while wave.len() < SCAN_CONCURRENCY {
+                let Some(item) = pending.pop_front() else {
+                    break;
                 };
-                if metadata.kind == EntryKind::Dir {
-                    steps.push(Step::Dir(dst_child.clone()));
-                    pending.push((src_child, dst_child));
-                } else {
-                    steps.push(Step::File {
-                        src: src_child,
-                        dst: dst_child,
-                        size: metadata.size,
-                    });
+                wave.push(item);
+            }
+
+            let listed = tokio::select! {
+                () = cancel.cancelled() => return Err(FsError::Cancelled),
+                res = stream::iter(wave)
+                    .map(|(src_dir, dst_dir, depth)| {
+                        let src = src.clone();
+                        async move {
+                            let entries = src.list(&src_dir).await?;
+                            Ok::<_, FsError>((src_dir, dst_dir, depth, entries))
+                        }
+                    })
+                    .buffer_unordered(SCAN_CONCURRENCY)
+                    .try_collect::<Vec<_>>() => res?,
+            };
+
+            let mut added_files = 0u64;
+            let mut added_bytes = 0u64;
+            for (src_dir, dst_dir, depth, entries) in listed {
+                self.check()?;
+                for entry in entries {
+                    // Names come from the source (possibly a remote server) and must stay one
+                    // component below the destination directory.
+                    let dst_child = child_path(dst, &dst_dir, &entry.name)?;
+                    let src_child = src.join(&src_dir, &entry.name);
+                    let metadata = match entry.metadata.kind {
+                        // Follow links to files; linked directories are skipped to avoid cycles.
+                        EntryKind::Symlink => {
+                            let target = tokio::select! {
+                                () = cancel.cancelled() => return Err(FsError::Cancelled),
+                                res = src.stat(&src_child) => res,
+                            };
+                            match target {
+                                Ok(target) if target.kind == EntryKind::File => target,
+                                _ => continue,
+                            }
+                        }
+                        EntryKind::Other => continue,
+                        _ => entry.metadata,
+                    };
+                    if metadata.kind == EntryKind::Dir {
+                        if depth >= MAX_SCAN_DEPTH {
+                            return Err(FsError::InvalidPath(format!(
+                                "directory tree exceeded max depth ({MAX_SCAN_DEPTH}): {src_child}"
+                            )));
+                        }
+                        dirs.push(dst_child.clone());
+                        pending.push_back((src_child, dst_child, depth + 1));
+                    } else {
+                        added_files += 1;
+                        added_bytes += metadata.size;
+                        files.push(FileStep {
+                            src: src_child,
+                            dst: dst_child,
+                            size: metadata.size,
+                        });
+                    }
                 }
             }
+            if added_files > 0 || added_bytes > 0 {
+                self.progress.update_throttled(|update| {
+                    update.files_total += added_files;
+                    update.bytes_total += added_bytes;
+                });
+            }
         }
-        Ok(steps)
+        Ok(Plan { dirs, files })
     }
 
     async fn run(&mut self, request: &TransferRequest) -> Result<(), FsError> {
-        let src_kind = request.src.stat(&request.src_path).await?.kind;
-        let Some((dst_path, _reservation)) = self.destination(request, src_kind).await? else {
-            self.update.skipped = true;
+        let top = tokio::select! {
+            () = self.cancel.cancelled() => return Err(FsError::Cancelled),
+            res = request.src.stat(&request.src_path) => res?,
+        };
+        let Some((dst_path, _reservation)) = self.destination(request, top.kind).await? else {
+            self.progress.publish_now(|update| {
+                update.skipped = true;
+            });
             return Ok(());
         };
-        self.update.dst_path = dst_path.clone();
-        let steps = self.plan(request, &dst_path).await?;
-        for step in &steps {
-            if let Step::File { size, .. } = step {
-                self.update.files_total += 1;
-                self.update.bytes_total += size;
-            }
-        }
-        self.publish();
-        for step in &steps {
+        self.progress.publish_now(|update| {
+            update.dst_path = dst_path.clone();
+        });
+        let plan = self.plan(request, top, &dst_path).await?;
+        self.progress.publish_now(|update| {
+            update.phase = TransferPhase::Transferring;
+            update.files_total = plan.files.len() as u64;
+            update.bytes_total = plan.files.iter().map(|f| f.size).sum();
+        });
+        for dir in &plan.dirs {
             self.check()?;
-            match step {
-                Step::Dir(path) => {
-                    if let Err(error) = request.dst.mkdir(path).await {
-                        // An existing directory is merged into (some SFTP servers report it as
-                        // a generic failure); anything else in its place is an error.
-                        match request.dst.stat(path).await {
-                            Ok(existing) => check_same_kind(path, EntryKind::Dir, existing.kind)?,
-                            Err(_) => return Err(error),
-                        }
-                    }
-                }
-                Step::File { src, dst, .. } => {
-                    self.copy_file(request, src, dst).await?;
-                    self.update.files_done += 1;
-                    self.progress();
+            if let Err(error) = request.dst.mkdir(dir).await {
+                // An existing directory is merged into (some SFTP servers report it as
+                // a generic failure); anything else in its place is an error.
+                match request.dst.stat(dir).await {
+                    Ok(existing) => check_same_kind(dir, EntryKind::Dir, existing.kind)?,
+                    Err(_) => return Err(error),
                 }
             }
         }
+        let concurrency = if plan.files.len() > 1 {
+            FILE_CONCURRENCY
+        } else {
+            1
+        };
+        let group_cancel = self.cancel.child_token();
+        let buffer = self.buffer;
+        let progress = self.progress.clone();
+        let src_fs = request.src.clone();
+        let dst_fs = request.dst.clone();
+        let conflict = request.conflict;
+        let copy_result = stream::iter(plan.files.into_iter().enumerate())
+            .map(|(index, step)| {
+                let progress = progress.clone();
+                let cancel = group_cancel.clone();
+                let src_fs = src_fs.clone();
+                let dst_fs = dst_fs.clone();
+                async move {
+                    if cancel.is_cancelled() {
+                        return Err(FsError::Cancelled);
+                    }
+                    let res = copy_file_item(
+                        &progress,
+                        &cancel,
+                        buffer,
+                        src_fs.as_ref(),
+                        dst_fs.as_ref(),
+                        conflict,
+                        &step.src,
+                        &step.dst,
+                        index,
+                    )
+                    .await;
+                    if res.is_err() {
+                        cancel.cancel();
+                    } else {
+                        progress.update_throttled(|update| {
+                            update.files_done += 1;
+                        });
+                    }
+                    res
+                }
+            })
+            .buffer_unordered(concurrency)
+            .try_collect::<Vec<()>>()
+            .await;
+        copy_result?;
         Ok(())
     }
+}
 
-    /// Copies `src` to a temporary file beside `dst`, then moves it over `dst`. The temporary file
-    /// gets an existing `dst`'s permissions before any data is written, so the copy is never more
-    /// readable than the file it replaces. A failure at any point leaves an existing `dst`
-    /// untouched and removes only the temporary file.
-    async fn copy_file(
-        &mut self,
-        request: &TransferRequest,
-        src: &str,
-        dst: &str,
-    ) -> Result<(), FsError> {
-        let fs = request.dst.as_ref();
-        let dir = fs
-            .parent(dst)
-            .ok_or_else(|| FsError::InvalidPath(dst.to_owned()))?;
-        let name: String = basename(dst).chars().take(100).collect();
-        let temp = fs.join(&dir, &format!(".{name}.{}.part", self.update.id));
-        let keep_mode = match fs.stat(dst).await {
-            Ok(existing) => {
-                check_same_kind(dst, EntryKind::File, existing.kind)?;
-                // Only "overwrite" replaces files; with "rename" or "skip" a file that appeared
-                // meanwhile is left alone.
-                if request.conflict != Conflict::Overwrite {
-                    return Err(FsError::AlreadyExists(dst.to_owned()));
-                }
-                existing.permissions
+/// Copies `src` to a temporary file beside `dst`, then moves it over `dst`. The temporary file
+/// gets an existing `dst`'s permissions before any data is written, so the copy is never more
+/// readable than the file it replaces. A failure at any point leaves an existing `dst`
+/// untouched and removes only the temporary file.
+#[allow(clippy::too_many_arguments)]
+async fn copy_file_item(
+    progress: &ProgressSink,
+    cancel: &CancellationToken,
+    buffer_len: usize,
+    src_fs: &dyn FileSystem,
+    dst_fs: &dyn FileSystem,
+    conflict: Conflict,
+    src: &str,
+    dst: &str,
+    index: usize,
+) -> Result<(), FsError> {
+    let dir = dst_fs
+        .parent(dst)
+        .ok_or_else(|| FsError::InvalidPath(dst.to_owned()))?;
+    let name: String = basename(dst).chars().take(100).collect();
+    let temp = dst_fs.join(&dir, &format!(".{name}.{}.{index}.part", progress.id()));
+    let keep_mode = match dst_fs.stat(dst).await {
+        Ok(existing) => {
+            check_same_kind(dst, EntryKind::File, existing.kind)?;
+            // Only "overwrite" replaces files; with "rename" or "skip" a file that appeared
+            // meanwhile is left alone.
+            if conflict != Conflict::Overwrite {
+                return Err(FsError::AlreadyExists(dst.to_owned()));
             }
-            Err(FsError::NotFound(_)) => None,
-            Err(error) => return Err(error),
-        };
-        let result = match self.copy(request, src, &temp, keep_mode).await {
-            Ok(()) => crate::replace::replace_file(fs, &temp, dst, &format!("{temp}.old")).await,
-            Err(error) => Err(error),
-        };
-        if result.is_err()
-            && let Err(cleanup) = fs.remove_file(&temp).await
-            && !matches!(cleanup, FsError::NotFound(_))
-        {
-            tracing::debug!(%cleanup, temp, "removing temporary file failed");
+            existing.permissions
         }
-        result
+        Err(FsError::NotFound(_)) => None,
+        Err(error) => return Err(error),
+    };
+    let result = match copy_stream(progress, cancel, buffer_len, src_fs, dst_fs, src, &temp, keep_mode).await {
+        Ok(()) => crate::replace::replace_file(dst_fs, &temp, dst, &format!("{temp}.old")).await,
+        Err(error) => Err(error),
+    };
+    if result.is_err()
+        && let Err(cleanup) = dst_fs.remove_file(&temp).await
+        && !matches!(cleanup, FsError::NotFound(_))
+    {
+        tracing::debug!(%cleanup, temp, "removing temporary file failed");
     }
+    result
+}
 
-    /// Copies `src` to `dst`. With `mode`, `dst` gets those permissions right after it is created,
-    /// before data is written.
-    async fn copy(
-        &mut self,
-        request: &TransferRequest,
-        src: &str,
-        dst: &str,
-        mode: Option<u32>,
-    ) -> Result<(), FsError> {
-        let mut reader = request.src.open_read(src).await?;
-        let mut writer = request.dst.open_write(dst).await?;
-        if let Some(mode) = mode {
-            request.dst.set_permissions(dst, mode).await?;
-        }
-        let mut buffer = vec![0; self.buffer];
-        let cancel = self.cancel.clone();
-        loop {
-            let read = tokio::select! {
-                () = cancel.cancelled() => return Err(FsError::Cancelled),
-                read = reader.read(&mut buffer) => read.map_err(|error| FsError::from_io(&error, src))?,
-            };
-            if read == 0 {
-                break;
-            }
-            tokio::select! {
-                () = cancel.cancelled() => return Err(FsError::Cancelled),
-                written = writer.write_all(&buffer[..read]) => {
-                    written.map_err(|error| FsError::from_io(&error, dst))?;
-                }
-            }
-            self.update.bytes_done += read as u64;
-            self.progress();
-        }
-        writer
-            .shutdown()
-            .await
-            .map_err(|error| FsError::from_io(&error, dst))
+/// Copies `src` to `dst`. With `mode`, `dst` gets those permissions right after it is created,
+/// before data is written.
+#[allow(clippy::too_many_arguments)]
+async fn copy_stream(
+    progress: &ProgressSink,
+    cancel: &CancellationToken,
+    buffer_len: usize,
+    src_fs: &dyn FileSystem,
+    dst_fs: &dyn FileSystem,
+    src: &str,
+    dst: &str,
+    mode: Option<u32>,
+) -> Result<(), FsError> {
+    let mut reader = tokio::select! {
+        () = cancel.cancelled() => return Err(FsError::Cancelled),
+        res = src_fs.open_read(src) => res?,
+    };
+    let mut writer = tokio::select! {
+        () = cancel.cancelled() => return Err(FsError::Cancelled),
+        res = dst_fs.open_write(dst) => res?,
+    };
+    if let Some(mode) = mode {
+        dst_fs.set_permissions(dst, mode).await?;
     }
+    let mut buffer = vec![0; buffer_len];
+    loop {
+        let read = tokio::select! {
+            () = cancel.cancelled() => return Err(FsError::Cancelled),
+            read = reader.read(&mut buffer) => read.map_err(|error| FsError::from_io(&error, src))?,
+        };
+        if read == 0 {
+            break;
+        }
+        tokio::select! {
+            () = cancel.cancelled() => return Err(FsError::Cancelled),
+            written = writer.write_all(&buffer[..read]) => {
+                written.map_err(|error| FsError::from_io(&error, dst))?;
+            }
+        }
+        progress.update_throttled(|update| {
+            update.bytes_done += read as u64;
+        });
+    }
+    writer
+        .shutdown()
+        .await
+        .map_err(|error| FsError::from_io(&error, dst))
 }
 
 #[cfg(test)]

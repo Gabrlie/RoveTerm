@@ -283,6 +283,29 @@ pub fn transfer_discard_staged(
     Ok(())
 }
 
+/// Opens a dedicated SFTP channel on the underlying SSH connection when available so large folder
+/// transfers do not stall directory browsing on the main SFTP session.
+async fn transfer_remote_fs(
+    state: &AppState,
+    fsid: FsId,
+    fallback: Arc<dyn FileSystem>,
+) -> Arc<dyn FileSystem> {
+    let connection = state
+        .fs_connections
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&fsid).cloned());
+    if let Some(connection) = connection {
+        match connection.open_sftp().await {
+            Ok(dedicated) => return Arc::new(dedicated),
+            Err(error) => {
+                tracing::debug!(%error, "opening dedicated SFTP channel for transfer failed; reusing browser session");
+            }
+        }
+    }
+    fallback
+}
+
 /// Queues uploads of local files or directories into `remote_dir`.
 #[tauri::command]
 pub async fn transfer_upload(
@@ -292,11 +315,13 @@ pub async fn transfer_upload(
     remote_dir: String,
     conflict: Conflict,
 ) -> Result<Vec<TransferId>, CommandError> {
-    let remote = state.fs_sessions.get(fs_id(&id)?)?;
+    let fsid = fs_id(&id)?;
+    let remote = state.fs_sessions.get(fsid)?;
     check_count(&local_paths)?;
     for path in &local_paths {
         local_path(path)?;
     }
+    let remote = transfer_remote_fs(&state, fsid, remote).await;
     let local: Arc<dyn FileSystem> = state.local_fs.clone();
     let ids = enqueue_all(
         &state,
@@ -334,7 +359,8 @@ pub async fn transfer_download(
     local_dir: Option<String>,
     conflict: Conflict,
 ) -> Result<Vec<TransferId>, CommandError> {
-    let remote = state.fs_sessions.get(fs_id(&id)?)?;
+    let fsid = fs_id(&id)?;
+    let remote = state.fs_sessions.get(fsid)?;
     check_count(&remote_paths)?;
     for path in &remote_paths {
         remote_path(path)?;
@@ -343,6 +369,7 @@ pub async fn transfer_download(
         Some(dir) => local_path(&dir)?.to_owned(),
         None => download_dir(&app)?,
     };
+    let remote = transfer_remote_fs(&state, fsid, remote).await;
     let local: Arc<dyn FileSystem> = state.local_fs.clone();
     Ok(enqueue_all(
         &state,

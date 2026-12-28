@@ -7,8 +7,8 @@ use common::Harness;
 use devsshd::DevConfig;
 use rove_fs::{
     Conflict, EntryKind, FileSystem, FsError, LocalFs, TextEditError, TransferConfig,
-    TransferQueue, TransferRequest, TransferState, TransferUpdate, read_text_file, remove_all,
-    save_text_file, text_version,
+    TransferPhase, TransferQueue, TransferRequest, TransferState, TransferUpdate, read_text_file,
+    remove_all, save_text_file, text_version,
 };
 
 fn rooted(root: &std::path::Path) -> DevConfig {
@@ -241,4 +241,78 @@ async fn edits_utf8_text_with_version_checks_and_private_exclusive_staging() {
     writer.shutdown().await.unwrap();
     assert!(sftp.create_new_private(&staging).await.is_err());
     assert_eq!(std::fs::read(root.path().join("stage")).unwrap(), b"keep");
+}
+
+#[tokio::test]
+async fn downloads_nested_many_small_files_folder_with_scan_phase() {
+    let remote = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let src_root = remote.path().join("many");
+    for dir in 0..4 {
+        let sub = src_root.join(format!("dir-{dir}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        for file in 0..15 {
+            std::fs::write(
+                sub.join(format!("f-{file:02}.txt")),
+                format!("payload-{dir}-{file}"),
+            )
+            .unwrap();
+        }
+    }
+
+    let harness = Harness::new(rooted(remote.path())).await;
+    let connection = harness.connect().await;
+    let sftp: Arc<dyn FileSystem> = Arc::new(connection.open_sftp().await.unwrap());
+    let home = sftp.home().await.unwrap();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let _listener = harness.events.on::<TransferUpdate>(move |update| {
+        let _ = tx.send(update.clone());
+    });
+    let queue = TransferQueue::new(TransferConfig::default(), harness.events.clone());
+
+    let id = queue.enqueue(TransferRequest {
+        src: sftp.clone(),
+        src_path: sftp.join(&home, "many"),
+        dst: Arc::new(LocalFs),
+        dst_dir: local.path().to_string_lossy().into_owned(),
+        conflict: Conflict::Overwrite,
+        tag: "download".into(),
+    });
+
+    let mut saw_scanning = false;
+    let mut saw_transferring = false;
+    let final_update = loop {
+        let update = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if update.id != id {
+            continue;
+        }
+        if update.phase == TransferPhase::Scanning {
+            saw_scanning = true;
+        }
+        if update.phase == TransferPhase::Transferring {
+            saw_transferring = true;
+        }
+        if update.state.is_final() {
+            break update;
+        }
+    };
+
+    assert_eq!(
+        final_update.state,
+        TransferState::Done,
+        "{:?}",
+        final_update.error
+    );
+    assert!(saw_scanning, "expected scanning phase before transfer");
+    assert!(saw_transferring, "expected transferring phase");
+    assert_eq!(final_update.files_total, 60);
+    assert_eq!(final_update.files_done, 60);
+    assert_eq!(
+        std::fs::read_to_string(local.path().join("many/dir-3/f-14.txt")).unwrap(),
+        "payload-3-14"
+    );
 }

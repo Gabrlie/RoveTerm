@@ -24,8 +24,8 @@ pub use text::{
     validate_text,
 };
 pub use transfer::{
-    Conflict, TransferConfig, TransferId, TransferQueue, TransferRequest, TransferState,
-    TransferUpdate,
+    Conflict, TransferConfig, TransferId, TransferPhase, TransferQueue, TransferRequest,
+    TransferState, TransferUpdate,
 };
 
 /// What a directory entry is. Symlinks are reported as such and not followed.

@@ -729,6 +729,8 @@ export type Conflict = 'overwrite' | 'rename' | 'skip';
 
 export type TransferState = 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
 
+export type TransferPhase = 'queued' | 'scanning' | 'transferring' | 'verifying' | 'extracting' | 'done';
+
 export interface StagedUpload {
   path: string;
   name: string;
@@ -743,6 +745,7 @@ export interface TransferUpdate {
   dst_label: string;
   dst_path: string;
   state: TransferState;
+  phase?: TransferPhase;
   bytes_done: number;
   bytes_total: number;
   files_done: number;

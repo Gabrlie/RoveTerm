@@ -14,8 +14,26 @@
   let exporting = $state(false);
 
   const failure = $derived(row.error ? errorText({ code: `fs.${row.error.kind}`, message: row.error.detail ?? '' }) : '');
+  const indeterminate = $derived(
+    row.state === 'running' &&
+      (row.phase === 'scanning' ||
+        row.phase === 'verifying' ||
+        row.phase === 'extracting' ||
+        (row.bytes_total === 0 && row.bytes_done > 0)),
+  );
   const status = $derived.by(() => {
-    if (row.state === 'running') return `${formatSize(row.bytes_done)} / ${formatSize(row.bytes_total)}`;
+    if (row.state === 'running') {
+      if (row.phase === 'scanning') {
+        return row.files_total > 0
+          ? t('transfer.scanningCount', { files: row.files_total, size: formatSize(row.bytes_total) })
+          : t('transfer.scanning');
+      }
+      if (row.phase === 'verifying') return t('transfer.verifying');
+      if (row.phase === 'extracting') return t('transfer.extracting');
+      if (row.bytes_total === 0 && row.bytes_done > 0) return formatSize(row.bytes_done);
+      const sizeText = `${formatSize(row.bytes_done)} / ${formatSize(row.bytes_total)}`;
+      return row.files_total > 1 ? `${row.files_done}/${row.files_total} · ${sizeText}` : sizeText;
+    }
     if (row.state === 'done' && row.skipped) return t('transfer.skipped');
     if (row.state === 'done') return row.bytes_total > 0 ? formatSize(row.bytes_total) : t('transfer.done');
     return t(`transfer.${row.state}`);
@@ -48,7 +66,7 @@
       <span class="status">{failure || status}</span>
     </div>
     {#if !isFinal(row)}
-      <span class="bar"><span style:width="{progress(row)}%"></span></span>
+      <span class="bar" class:indeterminate><span style:width={indeterminate ? undefined : `${progress(row)}%`}></span></span>
     {:else}
       <span class="where">{where}</span>
     {/if}
@@ -152,5 +170,17 @@
     height: 100%;
     background: var(--accent);
     transition: width var(--dur-fast) linear;
+  }
+  .bar.indeterminate span {
+    width: 35%;
+    animation: transfer-indeterminate 1.2s ease-in-out infinite;
+  }
+  @keyframes transfer-indeterminate {
+    0% {
+      transform: translateX(-100%);
+    }
+    100% {
+      transform: translateX(300%);
+    }
   }
 </style>

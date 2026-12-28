@@ -15,7 +15,8 @@ use rove_vault::HostKey;
 use russh::client::{self, Handle};
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{ChannelMsg, ChannelWriteHalf, Disconnect};
-use russh_sftp::client::SftpSession;
+use russh_sftp::client::rawsession::{Limits, RawSftpSession};
+use russh_sftp::client::Config as SftpConfig;
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -575,10 +576,38 @@ impl SshConnection {
             }
         }
         let lease = self.lease();
-        let session = SftpSession::new(channel.into_stream())
+        let cfg = SftpConfig {
+            request_timeout_secs: 60,
+            ..SftpConfig::default()
+        };
+        let mut raw = RawSftpSession::new_with_config(channel.into_stream(), cfg);
+        raw.init()
             .await
             .map_err(|error| SshError::Sftp(error.to_string()))?;
-        Ok(SftpFs::new(session, self.target.location(), lease))
+        let mut read_chunk: u32 = 64 * 1024;
+        let mut write_chunk: u32 = 32 * 1024;
+        if let Ok(ext) = raw.limits().await {
+            let limits = Limits {
+                packet_len: (ext.max_packet_len > 0).then_some(ext.max_packet_len),
+                read_len: (ext.max_read_len > 0).then_some(ext.max_read_len),
+                write_len: (ext.max_write_len > 0).then_some(ext.max_write_len),
+                open_handles: (ext.max_open_handles > 0).then_some(ext.max_open_handles),
+            };
+            if ext.max_read_len > 0 {
+                read_chunk = ext.max_read_len.clamp(16 * 1024, 256 * 1024) as u32;
+            }
+            if ext.max_write_len > 0 {
+                write_chunk = ext.max_write_len.clamp(16 * 1024, 256 * 1024) as u32;
+            }
+            raw.set_limits(limits);
+        }
+        Ok(SftpFs::new(
+            Arc::new(raw),
+            read_chunk,
+            write_chunk,
+            self.target.location(),
+            lease,
+        ))
     }
 
     /// Runs `command` on the server without a PTY and collects its output. Output beyond `limit`
