@@ -9,6 +9,7 @@ pub mod backend;
 pub mod detect;
 pub mod edit;
 pub mod host;
+pub mod inbox;
 pub mod llm;
 pub mod mcp;
 pub mod models;

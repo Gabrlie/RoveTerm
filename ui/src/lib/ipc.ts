@@ -419,8 +419,12 @@ export interface ListedModel {
   context: number | null;
 }
 
+export type BusySubmitMode = 'queue' | 'steer';
+
 export interface AiPrefs {
   mode: AiMode;
+  /** Default delivery mode when submitting a prompt while an agent turn is running. */
+  busy_submit: BusySubmitMode;
   providers: ProviderPrefs[];
   /** `builtin:<provider id>` or `acp:<agent id>`. */
   default_agent: string | null;
@@ -1401,6 +1405,15 @@ export interface SessionStats {
   avg_tokens_per_second: number | null;
 }
 
+export type DeliveryMode = 'steer' | 'queue';
+
+export interface QueuedPrompt {
+  id: string;
+  text: string;
+  mode: DeliveryMode;
+  created_at: number;
+}
+
 export type SessionUpdate =
   | { kind: 'message'; text: string; message_id: string | null }
   | { kind: 'thought'; text: string }
@@ -1412,6 +1425,8 @@ export type SessionUpdate =
   | { kind: 'usage'; used: number; size: number }
   | { kind: 'commands'; commands: AgentCommand[] }
   | { kind: 'compacted'; summary: string }
+  | { kind: 'queue_updated'; items: QueuedPrompt[] }
+  | { kind: 'user_injected'; text: string; mode: DeliveryMode }
   | {
       kind: 'stats';
       input_tokens: number | null;
@@ -1593,6 +1608,26 @@ export function aiRename(id: string, title: string): Promise<string> {
 /** Sends a prompt and resolves with the stop reason when the turn ends. */
 export function aiPrompt(id: string, text: string, requestId?: string): Promise<string> {
   return invoke('ai_prompt', { id, text, requestId });
+}
+
+/** Enqueues a prompt for steering (`steer`) or post-turn follow-up (`queue`) while running. */
+export function aiEnqueue(id: string, text: string, mode: DeliveryMode): Promise<QueuedPrompt> {
+  return invoke('ai_enqueue', { id, text, mode });
+}
+
+/** Removes a pending steering or queued prompt before it is consumed. */
+export function aiQueueRemove(id: string, itemId: string): Promise<boolean> {
+  return invoke('ai_queue_remove', { id, itemId });
+}
+
+/** Promotes a queued follow-up prompt to mid-turn steering. */
+export function aiQueuePromote(id: string, itemId: string): Promise<boolean> {
+  return invoke('ai_queue_promote', { id, itemId });
+}
+
+/** Updates the text of a pending steering or queued prompt. */
+export function aiQueueUpdate(id: string, itemId: string, text: string): Promise<boolean> {
+  return invoke('ai_queue_update', { id, itemId, text });
 }
 
 export function aiMemoryGet(scope: string): Promise<string> {

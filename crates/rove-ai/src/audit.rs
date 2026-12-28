@@ -519,6 +519,12 @@ impl Auditor {
                 self.flush();
                 self.write(KIND_COMPACTED, json!({ "summary": summary }));
             }
+            AiEvent::Update {
+                update: SessionUpdate::UserInjected { text, .. },
+            } => {
+                self.flush();
+                self.prompt(text);
+            }
             // The agent's own tools: what it reported once they finished.
             AiEvent::Update {
                 update: SessionUpdate::ToolCall { call, .. },
@@ -983,5 +989,31 @@ mod tests {
                 && text == "Checking.\n\n[command `df -h`: exit 0]\n\n[file_write `/a`: refused by the user]\n\n80% used.")
         );
         assert!(matches!(&messages[2], Message::User { text } if text == "thanks"));
+    }
+
+    #[test]
+    fn user_injected_flushes_partial_reply_and_records_prompt() {
+        let (audit, records) = auditor();
+        audit.prompt("check nginx");
+        audit.event(&AiEvent::Update {
+            update: SessionUpdate::Message {
+                text: "Checking /etc/nginx".into(),
+                message_id: Some("t0s0".into()),
+            },
+        });
+        audit.event(&AiEvent::Update {
+            update: SessionUpdate::UserInjected {
+                text: "skip /etc/nginx, check caddy instead".into(),
+                mode: crate::inbox::DeliveryMode::Steer,
+            },
+        });
+        let records = records.lock().unwrap();
+        let kinds: Vec<&str> = records.iter().map(|r| r.kind.as_str()).collect();
+        assert_eq!(kinds, [KIND_PROMPT, KIND_RENAMED, KIND_MESSAGE, KIND_PROMPT]);
+        assert_eq!(records[2].payload["text"], "Checking /etc/nginx");
+        assert_eq!(
+            records[3].payload["text"],
+            "skip /etc/nginx, check caddy instead"
+        );
     }
 }

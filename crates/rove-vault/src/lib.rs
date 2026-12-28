@@ -40,11 +40,11 @@ pub use model::{
 };
 pub use prefs::{
     Accent, AgentAuth, AgentPrefs, AgentsPrefs, AiMode, AiPrefs, AppearancePrefs, Bell,
-    ConflictChoice, ConnectionPrefs, CpuDisplay, CursorStyle, CustomAgent, DevicePrefs,
-    ExternalEditorPrefs, FilePrefs, Language, MemoryDisplay, NetworkDisplay, NetworkUnit,
-    Preferences, ProviderFormat, ProviderPrefs, ReasoningEffort, Repeat, ReviewModel, ReviewerKind,
-    RightClick, Schedule, StatusPrefs, TailscalePrefs, TerminalPrefs, Theme, UpdateChannel,
-    UpdatePrefs, WebSearchApiKind, WebSearchMode, WebSearchPrefs,
+    BusySubmitMode, ConflictChoice, ConnectionPrefs, CpuDisplay, CursorStyle, CustomAgent,
+    DevicePrefs, ExternalEditorPrefs, FilePrefs, Language, MemoryDisplay, NetworkDisplay,
+    NetworkUnit, Preferences, ProviderFormat, ProviderPrefs, ReasoningEffort, Repeat, ReviewModel,
+    ReviewerKind, RightClick, Schedule, StatusPrefs, TailscalePrefs, TerminalPrefs, Theme,
+    UpdateChannel, UpdatePrefs, WebSearchApiKind, WebSearchMode, WebSearchPrefs,
 };
 pub use snippets::{Snippet, SnippetDraft, SnippetId};
 pub use store::{LockReason, LockState, MAX_JUMP_DEPTH, SCHEMA_VERSION, Vault};

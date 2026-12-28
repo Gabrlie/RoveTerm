@@ -133,6 +133,15 @@ pub enum SessionUpdate {
     Compacted {
         summary: String,
     },
+    /// Snapshot of pending steering/queued user prompts for this session.
+    QueueUpdated {
+        items: Vec<crate::inbox::QueuedPrompt>,
+    },
+    /// A steering or queued user prompt was claimed and injected into the active conversation.
+    UserInjected {
+        text: String,
+        mode: crate::inbox::DeliveryMode,
+    },
     /// The agent's slash commands (its full list each time).
     Commands {
         commands: Vec<AgentCommand>,

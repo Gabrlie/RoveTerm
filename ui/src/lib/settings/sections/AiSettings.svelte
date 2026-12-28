@@ -11,7 +11,7 @@
   import { errorText, t } from '../../i18n';
   import {
     aiRevealKey, aiRevealReviewKey, aiRevealSearchKey, aiSetKey, aiSetReviewKey, aiSetSearchKey, externalInstall, externalSet, externalStatus,
-    type AgentAuth, type AgentChoice, type AiMode, type CustomAgent, type ExternalStatus, type Preferences, type ProviderPrefs, type WebSearchApiKind, type WebSearchMode,
+    type AgentAuth, type AgentChoice, type AiMode, type BusySubmitMode, type CustomAgent, type ExternalStatus, type Preferences, type ProviderPrefs, type WebSearchApiKind, type WebSearchMode,
   } from '../../ipc';
   import { ai } from '../../ai/ai.svelte';
   import AgentLoginDialog from '../../ai/AgentLoginDialog.svelte';
@@ -104,6 +104,10 @@
     { value: 'ask_all', label: t('ai.mode.ask_all') },
     { value: 'ask_by_risk', label: t('ai.mode.ask_by_risk') },
     { value: 'auto', label: t('ai.mode.auto') },
+  ];
+  const BUSY_SUBMIT_MODES: { value: BusySubmitMode; label: string }[] = [
+    { value: 'queue', label: t('ai.busySubmit.queue') },
+    { value: 'steer', label: t('ai.busySubmit.steer') },
   ];
   const AUTH: { value: AgentAuth; label: string }[] = [
     { value: 'auto', label: t('ai.auth.auto') },
@@ -338,6 +342,10 @@
     <div class="form-row">
       <span class="form-label">{t('ai.defaultMode')}<small>{t(`ai.modeHint.${rules.mode}`)}</small></span>
       <div class="control"><Select label={t('ai.defaultMode')} value={rules.mode} options={MODES} onchange={(value) => void updatePrefs((draft) => (draft.ai.mode = value))} /></div>
+    </div>
+    <div class="form-row">
+      <span class="form-label">{t('ai.busySubmit')}<small>{t('ai.busySubmitHint')}</small></span>
+      <div class="control"><Select label={t('ai.busySubmit')} value={rules.busy_submit} options={BUSY_SUBMIT_MODES} onchange={(value) => void updatePrefs((draft) => (draft.ai.busy_submit = value))} /></div>
     </div>
     <div class="form-row">
       <span class="form-label">{t('ai.maxSteps')}<small>{t('ai.maxStepsHint')}</small></span>

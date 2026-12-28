@@ -124,6 +124,20 @@ pub struct AiPrefs {
     /// Web search settings for the built-in assistant and fleet lead.
     #[serde(default)]
     pub web_search: WebSearchPrefs,
+    /// Default delivery mode when submitting a message while an AI turn is already running.
+    #[serde(default)]
+    pub busy_submit: BusySubmitMode,
+}
+
+/// Default delivery mode when submitting a prompt while an AI turn is running.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BusySubmitMode {
+    /// Park the message in FIFO order and send it after the current turn finishes.
+    #[default]
+    Queue,
+    /// Inject the message at the next safe step or tool boundary to redirect the active turn.
+    Steer,
 }
 
 /// How the built-in assistant performs web searches.
@@ -326,6 +340,7 @@ impl Default for AiPrefs {
     fn default() -> Self {
         Self {
             mode: AiMode::default(),
+            busy_submit: BusySubmitMode::default(),
             providers: Vec::new(),
             default_agent: None,
             read_only: Vec::new(),

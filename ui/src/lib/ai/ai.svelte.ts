@@ -4,6 +4,10 @@ import {
   aiAnswer,
   aiCancel,
   aiDelete,
+  aiEnqueue,
+  aiQueuePromote,
+  aiQueueRemove,
+  aiQueueUpdate,
   aiRecords,
   aiPrompt,
   aiSetMode,
@@ -22,6 +26,8 @@ import {
   type AiSessionSummary,
   type AiRecord,
   type ContextBreakdown,
+  type DeliveryMode,
+  type QueuedPrompt,
   type SessionStats,
   type ExternalEvent,
   type SubtaskEvent,
@@ -78,6 +84,9 @@ export class Chat {
   agentName = $state<string | null>(null);
   items = $state<ChatItem[]>([]);
   plan = $state<PlanEntry[]>([]);
+  /** Pending steering and follow-up prompts waiting in the backend inbox. */
+  queue = $state<QueuedPrompt[]>([]);
+  private lastTerminal: SessionId | null = null;
   private launching = $state(false);
   private preparing = $state(false);
   private stopping = $state(false);
@@ -268,6 +277,10 @@ export class Chat {
           this.commands = update.commands;
         } else if (update.kind === 'compacted') {
           this.items.push({ kind: 'compacted', summary: update.summary });
+        } else if (update.kind === 'queue_updated') {
+          this.queue = update.items;
+        } else if (update.kind === 'user_injected') {
+          this.items.push({ kind: 'user', text: update.text });
         } else if (update.kind === 'stats') {
           const { kind: _kind, ...stats } = update;
           this.stats = stats;
@@ -484,13 +497,16 @@ export class Chat {
 
   private async submit(request: PromptRequest, terminal: SessionId | null): Promise<void> {
     this.request = request;
+    this.lastTerminal = terminal;
     if (!(await this.start(terminal))) return;
     const id = this.id;
     if (!id) return;
     this.prompting = true;
     this.busy = true;
+    let completedNormally = false;
     try {
       const reason = await aiPrompt(id, request.text, request.id);
+      completedNormally = reason === 'end_turn';
       if (reason !== 'end_turn' && reason !== 'cancelled') {
         const key = `ai.stop.${reason}` as MessageKey;
         this.items.push({ kind: 'notice', text: t(key) === key ? reason : t(key), code: null });
@@ -504,7 +520,78 @@ export class Chat {
         this.unlistedSession = false;
         ai.notifySessionsChanged();
       }
+      if (completedNormally && this.canSend && this.queue.length > 0) {
+        void this.drainPendingWhenIdle(this.lastTerminal);
+      }
     }
+  }
+
+  /** Adds a steering or follow-up message while a turn is running. */
+  async enqueue(text: string, mode: DeliveryMode, terminal: SessionId | null): Promise<boolean> {
+    const id = this.id;
+    const trimmed = text.trim();
+    if (!id || !trimmed || this.stopping) return false;
+    this.lastTerminal = terminal;
+    try {
+      await aiEnqueue(id, trimmed, mode);
+      if (this.canSend && this.queue.length > 0) {
+        void this.drainPendingWhenIdle(terminal);
+      }
+      return true;
+    } catch (error) {
+      this.notice(error);
+      return false;
+    }
+  }
+
+  async removeQueued(itemId: string): Promise<boolean> {
+    const id = this.id;
+    if (!id) return false;
+    try {
+      return await aiQueueRemove(id, itemId);
+    } catch (error) {
+      this.notice(error);
+      return false;
+    }
+  }
+
+  async promoteQueued(itemId: string): Promise<boolean> {
+    const id = this.id;
+    if (!id) return false;
+    try {
+      return await aiQueuePromote(id, itemId);
+    } catch (error) {
+      this.notice(error);
+      return false;
+    }
+  }
+
+  async updateQueued(itemId: string, text: string): Promise<boolean> {
+    const id = this.id;
+    const trimmed = text.trim();
+    if (!id || !trimmed) return false;
+    try {
+      return await aiQueueUpdate(id, itemId, trimmed);
+    } catch (error) {
+      this.notice(error);
+      return false;
+    }
+  }
+
+  /** Sends one preserved queued prompt immediately when the chat is idle. */
+  async sendQueuedNow(item: QueuedPrompt, terminal: SessionId | null): Promise<void> {
+    if (!this.canSend) return;
+    const removed = await this.removeQueued(item.id);
+    if (removed) {
+      await this.send(item.text, terminal);
+    }
+  }
+
+  private async drainPendingWhenIdle(terminal: SessionId | null): Promise<void> {
+    if (!this.canSend || !this.id || this.queue.length === 0) return;
+    const next = this.queue.find((item) => item.mode === 'steer') ?? this.queue[0];
+    if (!next) return;
+    await this.sendQueuedNow(next, terminal);
   }
 
   handleWakeup(active: boolean, error?: { code: string; message: string }): void {
@@ -609,6 +696,7 @@ export class Chat {
     this.id = null;
     this.waking = false;
     this.busy = false;
+    this.queue = [];
     if (id) {
       delete ai.byId[id];
       await aiStop(id);

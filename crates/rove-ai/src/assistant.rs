@@ -295,6 +295,7 @@ pub struct Assistant {
     last_used: std::sync::atomic::AtomicU64,
     checkpoint_sink: Option<CheckpointSink>,
     pending_tool: std::sync::Mutex<Option<String>>,
+    inbox: Arc<crate::inbox::PromptInbox>,
 }
 
 struct RunningTurn<'a>(&'a std::sync::Mutex<Option<CancellationToken>>);
@@ -349,6 +350,13 @@ impl Assistant {
             })
             .unwrap_or_default();
         let models = vec![client.endpoint().model.clone()];
+        let inbox = Arc::new(crate::inbox::PromptInbox::new());
+        let observer_session = session.clone();
+        inbox.set_observer(Arc::new(move |items| {
+            observer_session.emit(AiEvent::Update {
+                update: SessionUpdate::QueueUpdated { items },
+            });
+        }));
         Self {
             client: std::sync::RwLock::new(client),
             models,
@@ -366,7 +374,13 @@ impl Assistant {
             last_used: std::sync::atomic::AtomicU64::new(0),
             checkpoint_sink: None,
             pending_tool: std::sync::Mutex::new(None),
+            inbox,
         }
+    }
+
+    /// Dual-queue inbox for mid-turn steering and post-turn follow-up prompts.
+    pub fn inbox(&self) -> &Arc<crate::inbox::PromptInbox> {
+        &self.inbox
     }
 
     /// Requires durable checkpoints around each request and tool invocation. A failed sink
@@ -837,8 +851,25 @@ impl Assistant {
         }
     }
 
+    fn inject_inbox_prompt(&self, history: &mut Vec<Message>, item: crate::inbox::QueuedPrompt) {
+        if self.session.is_parent_delegated() {
+            self.session.record_parent_instruction(&item.text);
+        } else {
+            self.session.record_user_instruction(&item.text);
+        }
+        history.push(Message::User {
+            text: item.text.clone(),
+        });
+        self.session.emit(AiEvent::Update {
+            update: SessionUpdate::UserInjected {
+                text: item.text,
+                mode: item.mode,
+            },
+        });
+    }
+
     async fn turn(&self, text: &str) -> Result<String, AssistantError> {
-        let turn = self.turns.fetch_add(1, Ordering::Relaxed);
+        let mut turn = self.turns.fetch_add(1, Ordering::Relaxed);
         let mut history = self.history.lock().await;
         let mut totals = self.totals.lock().await;
         totals.stats.turns = totals.stats.turns.saturating_add(1);
@@ -851,97 +882,186 @@ impl Assistant {
         } else {
             self.session.record_user_instruction(text);
         }
-        for step in 0..self.max_steps {
-            let client = self
-                .client
-                .read()
-                .map_err(|_| AssistantError::Busy)?
-                .clone();
-            let size = self.context_of(&client.endpoint().model);
-            let mut context = self
-                .compact_if_full(&client, &mut history, &mut totals)
-                .await?;
-            let message_id = format!("t{turn}s{step}");
-            let session = self.session.clone();
-            let mut on_delta = |delta: Delta| {
-                let update = match delta {
-                    Delta::Text(text) => SessionUpdate::Message {
-                        text,
-                        message_id: Some(message_id.clone()),
-                    },
-                    Delta::Thought(text) => SessionUpdate::Thought { text },
-                };
-                session.emit(AiEvent::Update { update });
-            };
-            self.persist(&history, None)?;
-            let reply = match totals
-                .complete(&client, &self.system, &history, &self.tools, &mut on_delta)
-                .await
-            {
-                Err(error) if context_overflow(&error) => {
-                    if !self
-                        .compact(&client, &mut history, &mut totals, true)
-                        .await?
-                    {
-                        return Err(error.into());
-                    }
-                    context = ContextBreakdown::estimate(&self.system, &self.tools, &history);
-                    totals
-                        .complete(&client, &self.system, &history, &self.tools, &mut on_delta)
-                        .await?
+
+        // Outer loop drains queued follow-up prompts after each completed turn (pi-agent-core /
+        // deepseek-harness dual-loop pattern).
+        loop {
+            let mut turn_finished = false;
+            for step in 0..self.max_steps {
+                // Safe step boundary: inject any waiting steering messages before the next LLM call.
+                for steered in self.inbox.drain_steering() {
+                    self.inject_inbox_prompt(&mut history, steered);
                 }
-                result => result?,
-            };
-            for search in &reply.native_searches {
-                self.session.record_native_web_search(search);
-            }
-            self.last_used.store(
-                reply.stats.input_tokens.map_or(0, |input| {
-                    input.saturating_add(reply.stats.output_tokens.unwrap_or(0))
-                }),
-                Ordering::Relaxed,
-            );
-            self.report_completion(&totals, &reply.stats, &mut context, size);
-            let calls = reply.tool_calls.clone();
-            history.push(Message::Assistant {
-                text: reply.text,
-                tool_calls: reply.tool_calls,
-                opaque: reply.opaque,
-            });
-            self.persist(&history, None)?;
-            if calls.is_empty() {
-                return Ok("end_turn".into());
-            }
-            for call in calls {
-                self.persist(&history, Some(call.id.clone()))?;
-                let started = Instant::now();
-                let result = match serde_json::from_str::<Value>(&call.arguments) {
-                    Ok(arguments) if arguments.is_object() => {
-                        match self.toolbox.call(&call.name, &arguments).await {
-                            Ok(result) => result,
-                            Err((_, message)) => tools::ToolResult {
-                                text: message,
-                                is_error: true,
-                            },
-                        }
+                let client = self
+                    .client
+                    .read()
+                    .map_err(|_| AssistantError::Busy)?
+                    .clone();
+                let size = self.context_of(&client.endpoint().model);
+                let mut context = self
+                    .compact_if_full(&client, &mut history, &mut totals)
+                    .await?;
+                let message_id = format!("t{turn}s{step}");
+                let session = self.session.clone();
+                let mut streamed_text = String::new();
+                self.persist(&history, None)?;
+
+                let steer_wait = self.inbox.steer_notified();
+                tokio::pin!(steer_wait);
+                steer_wait.as_mut().enable();
+                if self.inbox.has_steering() {
+                    continue;
+                }
+                // Race LLM streaming against an incoming steering prompt (no tools have started yet).
+                let completion = {
+                    let mut on_delta = |delta: Delta| {
+                        let update = match delta {
+                            Delta::Text(text) => {
+                                streamed_text.push_str(&text);
+                                SessionUpdate::Message {
+                                    text,
+                                    message_id: Some(message_id.clone()),
+                                }
+                            }
+                            Delta::Thought(text) => SessionUpdate::Thought { text },
+                        };
+                        session.emit(AiEvent::Update { update });
+                    };
+                    tokio::select! {
+                        biased;
+                        () = &mut steer_wait => None,
+                        res = totals.complete(&client, &self.system, &history, &self.tools, &mut on_delta) => Some(res),
                     }
-                    _ => tools::ToolResult {
-                        text: "the arguments are not a JSON object".into(),
-                        is_error: true,
-                    },
                 };
-                totals.stats.tool_ms = totals.stats.tool_ms.saturating_add(elapsed_ms(started));
-                history.push(Message::Tool {
-                    call_id: call.id,
-                    output: untrusted(&format!("tool:{}", call.name), &result.text),
-                    name: call.name,
-                    is_error: result.is_error,
+
+                let Some(raw_result) = completion else {
+                    if !streamed_text.trim().is_empty() {
+                        history.push(Message::Assistant {
+                            text: streamed_text,
+                            tool_calls: Vec::new(),
+                            opaque: None,
+                        });
+                        self.persist(&history, None)?;
+                    }
+                    continue;
+                };
+
+                let reply = match raw_result {
+                    Err(error) if context_overflow(&error) => {
+                        if !self
+                            .compact(&client, &mut history, &mut totals, true)
+                            .await?
+                        {
+                            return Err(error.into());
+                        }
+                        context = ContextBreakdown::estimate(&self.system, &self.tools, &history);
+                        let mut retry_delta = |delta: Delta| {
+                            let update = match delta {
+                                Delta::Text(text) => SessionUpdate::Message {
+                                    text,
+                                    message_id: Some(message_id.clone()),
+                                },
+                                Delta::Thought(text) => SessionUpdate::Thought { text },
+                            };
+                            session.emit(AiEvent::Update { update });
+                        };
+                        totals
+                            .complete(&client, &self.system, &history, &self.tools, &mut retry_delta)
+                            .await?
+                    }
+                    result => result?,
+                };
+                for search in &reply.native_searches {
+                    self.session.record_native_web_search(search);
+                }
+                self.last_used.store(
+                    reply.stats.input_tokens.map_or(0, |input| {
+                        input.saturating_add(reply.stats.output_tokens.unwrap_or(0))
+                    }),
+                    Ordering::Relaxed,
+                );
+                self.report_completion(&totals, &reply.stats, &mut context, size);
+                let calls = reply.tool_calls.clone();
+                history.push(Message::Assistant {
+                    text: reply.text,
+                    tool_calls: reply.tool_calls,
+                    opaque: reply.opaque,
                 });
                 self.persist(&history, None)?;
+                if calls.is_empty() {
+                    if self.inbox.has_steering() && step + 1 < self.max_steps {
+                        continue;
+                    }
+                    turn_finished = true;
+                    break;
+                }
+                let mut calls_iter = calls.into_iter();
+                while let Some(call) = calls_iter.next() {
+                    if self.inbox.has_steering() {
+                        // Skip remaining unstarted tool calls in this batch so steering takes
+                        // effect immediately without breaking tool_call/tool_result pairing.
+                        history.push(Message::Tool {
+                            call_id: call.id,
+                            output: untrusted(
+                                "system",
+                                "Skipped because the user sent a steering message.",
+                            ),
+                            name: call.name,
+                            is_error: true,
+                        });
+                        for skipped in calls_iter {
+                            history.push(Message::Tool {
+                                call_id: skipped.id,
+                                output: untrusted(
+                                    "system",
+                                    "Skipped because the user sent a steering message.",
+                                ),
+                                name: skipped.name,
+                                is_error: true,
+                            });
+                        }
+                        self.persist(&history, None)?;
+                        break;
+                    }
+                    self.persist(&history, Some(call.id.clone()))?;
+                    let started = Instant::now();
+                    let result = match serde_json::from_str::<Value>(&call.arguments) {
+                        Ok(arguments) if arguments.is_object() => {
+                            match self.toolbox.call(&call.name, &arguments).await {
+                                Ok(result) => result,
+                                Err((_, message)) => tools::ToolResult {
+                                    text: message,
+                                    is_error: true,
+                                },
+                            }
+                        }
+                        _ => tools::ToolResult {
+                            text: "the arguments are not a JSON object".into(),
+                            is_error: true,
+                        },
+                    };
+                    totals.stats.tool_ms = totals.stats.tool_ms.saturating_add(elapsed_ms(started));
+                    history.push(Message::Tool {
+                        call_id: call.id,
+                        output: untrusted(&format!("tool:{}", call.name), &result.text),
+                        name: call.name,
+                        is_error: result.is_error,
+                    });
+                    self.persist(&history, None)?;
+                }
+                totals.emit(&self.session, &reply.stats, &context);
             }
-            totals.emit(&self.session, &reply.stats, &context);
+            if !turn_finished {
+                return Ok("max_turn_requests".into());
+            }
+            if let Some(next) = self.inbox.pop_next() {
+                turn = self.turns.fetch_add(1, Ordering::Relaxed);
+                totals.stats.turns = totals.stats.turns.saturating_add(1);
+                self.inject_inbox_prompt(&mut history, next);
+                continue;
+            }
+            return Ok("end_turn".into());
         }
-        Ok("max_turn_requests".into())
     }
 }
 

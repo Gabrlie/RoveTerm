@@ -95,6 +95,10 @@ struct Entry {
     builtin: Option<Arc<InteractiveAssistant>>,
     backend: Arc<dyn AgentBackend>,
     auditor: Arc<Auditor>,
+    /// Dual-queue inbox (mid-turn steer + post-turn follow-up queue).
+    inbox: Arc<rove_ai::inbox::PromptInbox>,
+    /// Set when an ACP steer interrupts the running turn so `ai_prompt` immediately sends the steer.
+    steer_interrupting: std::sync::atomic::AtomicBool,
     /// The built-in MCP server of an ACP agent.
     mcp: Option<tokio::task::JoinHandle<()>>,
     /// The fleet lead conversation that started this sub-agent.
@@ -104,6 +108,7 @@ struct Entry {
 /// A model change takes the write lock between complete turns.
 struct InteractiveAssistant {
     assistant: tokio::sync::RwLock<Assistant>,
+    inbox: Arc<rove_ai::inbox::PromptInbox>,
     session: Arc<AiSession>,
     provider: Arc<std::sync::RwLock<ProviderPrefs>>,
     info: std::sync::Mutex<SessionInfo>,
@@ -2476,6 +2481,7 @@ pub async fn ai_start(
                 resumed: earlier.is_some(),
             };
             let active = Arc::new(InteractiveAssistant {
+                inbox: assistant.inbox().clone(),
                 session: assistant.session().clone(),
                 ops: operations,
                 wakeups: Default::default(),
@@ -2593,12 +2599,26 @@ pub async fn ai_start(
         resumed: earlier.is_some(),
         parent: None,
     });
+    let inbox = if let Some(active) = &builtin {
+        active.inbox.clone()
+    } else {
+        let inbox = Arc::new(rove_ai::inbox::PromptInbox::new());
+        let observer_session = backend.session().clone();
+        inbox.set_observer(Arc::new(move |items| {
+            observer_session.emit(AiEvent::Update {
+                update: acp::SessionUpdate::QueueUpdated { items },
+            });
+        }));
+        inbox
+    };
     state.ai.entries.lock().await.insert(
         id,
         Arc::new(Entry {
             builtin,
             backend,
             auditor,
+            inbox,
+            steer_interrupting: std::sync::atomic::AtomicBool::new(false),
             mcp,
             parent: None,
         }),
@@ -2714,6 +2734,8 @@ pub(crate) async fn start_external(
             builtin: None,
             backend: Arc::new(ExternalBackend(session.clone())),
             auditor,
+            inbox: Arc::new(rove_ai::inbox::PromptInbox::new()),
+            steer_interrupting: std::sync::atomic::AtomicBool::new(false),
             mcp: None,
             parent: None,
         }),
@@ -2858,6 +2880,8 @@ pub(crate) async fn start_ops_worker(
         id.clone(),
         Arc::new(Entry {
             builtin: None,
+            inbox: assistant.inbox().clone(),
+            steer_interrupting: std::sync::atomic::AtomicBool::new(false),
             backend: assistant.clone(),
             auditor,
             mcp: None,
@@ -3171,6 +3195,8 @@ pub(crate) async fn run_scheduled(
         id.clone(),
         Arc::new(Entry {
             builtin: None,
+            inbox: assistant.inbox().clone(),
+            steer_interrupting: std::sync::atomic::AtomicBool::new(false),
             backend: assistant.clone(),
             auditor: auditor.clone(),
             mcp: None,
@@ -3396,16 +3422,155 @@ pub async fn ai_prompt(
         .await;
         drop(turn);
         outcome?
-    } else {
-        if entry.builtin.is_none() {
-            entry.backend.session().record_user_instruction(&text);
-        }
+    } else if entry.builtin.is_some() {
         entry.auditor.prompt(&text);
         let result = entry.backend.prompt(&text).await;
         audit_turn_end(&entry.auditor, &result);
         result
+    } else {
+        // ACP external agent: support post-turn FIFO queue natively and mid-turn steer via
+        // graceful session/cancel followed immediately by the steering prompt.
+        let mut current = text;
+        let mut first = true;
+        loop {
+            entry
+                .steer_interrupting
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            entry.backend.session().record_user_instruction(&current);
+            if first {
+                entry.auditor.prompt(&current);
+                first = false;
+            }
+            let result = entry.backend.prompt(&current).await;
+            audit_turn_end(&entry.auditor, &result);
+
+            let was_steer_interrupt = entry
+                .steer_interrupting
+                .swap(false, std::sync::atomic::Ordering::SeqCst);
+            if was_steer_interrupt {
+                let steered = entry.inbox.drain_steering();
+                if !steered.is_empty() {
+                    let combined = steered
+                        .iter()
+                        .map(|item| item.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    for item in steered {
+                        entry.backend.session().emit(AiEvent::Update {
+                            update: acp::SessionUpdate::UserInjected {
+                                text: item.text,
+                                mode: item.mode,
+                            },
+                        });
+                    }
+                    current = combined;
+                    continue;
+                }
+            }
+            match &result {
+                Ok(reason) if reason == "end_turn" => {
+                    if let Some(next) = entry.inbox.pop_next() {
+                        entry.backend.session().emit(AiEvent::Update {
+                            update: acp::SessionUpdate::UserInjected {
+                                text: next.text.clone(),
+                                mode: next.mode,
+                            },
+                        });
+                        current = next.text;
+                        continue;
+                    }
+                    break result;
+                }
+                _ => break result,
+            }
+        }
     };
     result.map_err(backend_error)
+}
+
+/// Enqueues a prompt for steering (`steer`) or post-turn follow-up (`queue`) while a session runs.
+#[tauri::command]
+pub async fn ai_enqueue(
+    state: State<'_, AppState>,
+    id: String,
+    text: String,
+    mode: rove_ai::inbox::DeliveryMode,
+) -> Result<rove_ai::inbox::QueuedPrompt, CommandError> {
+    if text.trim().is_empty() || text.len() > MAX_PROMPT {
+        return Err(CommandError::new(
+            "input.invalid",
+            "the message is empty or too long",
+        ));
+    }
+    let entry = state.ai.get(&id).await?;
+    let item = entry
+        .inbox
+        .enqueue(text, mode)
+        .map_err(|msg| CommandError::new("input.invalid", msg))?;
+    if mode == rove_ai::inbox::DeliveryMode::Steer && entry.builtin.is_none() {
+        entry
+            .steer_interrupting
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let backend = entry.backend.clone();
+        tokio::spawn(async move {
+            backend.cancel().await;
+        });
+    }
+    Ok(item)
+}
+
+/// Removes a pending steering or queued prompt before it is consumed.
+#[tauri::command]
+pub async fn ai_queue_remove(
+    state: State<'_, AppState>,
+    id: String,
+    item_id: String,
+) -> Result<bool, CommandError> {
+    let entry = state.ai.get(&id).await?;
+    Ok(entry.inbox.remove(&item_id).is_some())
+}
+
+/// Promotes a queued follow-up prompt to mid-turn steering (`steer`).
+#[tauri::command]
+pub async fn ai_queue_promote(
+    state: State<'_, AppState>,
+    id: String,
+    item_id: String,
+) -> Result<bool, CommandError> {
+    let entry = state.ai.get(&id).await?;
+    let promoted = entry.inbox.promote_to_steer(&item_id).is_some();
+    if promoted && entry.builtin.is_none() {
+        entry
+            .steer_interrupting
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let backend = entry.backend.clone();
+        tokio::spawn(async move {
+            backend.cancel().await;
+        });
+    }
+    Ok(promoted)
+}
+
+/// Edits the text of a pending steering or queued prompt.
+#[tauri::command]
+pub async fn ai_queue_update(
+    state: State<'_, AppState>,
+    id: String,
+    item_id: String,
+    text: String,
+) -> Result<bool, CommandError> {
+    if text.trim().is_empty() || text.len() > MAX_PROMPT {
+        return Err(CommandError::new(
+            "input.invalid",
+            "the message is empty or too long",
+        ));
+    }
+    let entry = state.ai.get(&id).await?;
+    let updated = entry
+        .inbox
+        .update_text(&item_id, text)
+        .map_err(|msg| CommandError::new("input.invalid", msg))?;
+    Ok(updated.is_some())
 }
 
 fn audit_turn_end(auditor: &Auditor, result: &Result<String, impl std::fmt::Display>) {
@@ -3428,6 +3593,9 @@ pub async fn ai_cancel(
         Err(_) if cancelled => return Ok(()),
         Err(error) => return Err(error),
     };
+    entry
+        .steer_interrupting
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     let _lead = if let Some(active) = entry.builtin.as_ref().filter(|active| active.ops.is_some()) {
         let cancel = LeadCancellation::begin(active);
         entry.backend.cancel().await;

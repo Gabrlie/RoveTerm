@@ -23,8 +23,10 @@
   import { vault } from '../vault/vault.svelte';
   import { t, type MessageKey } from '../i18n';
   import { aiCancel } from '../ipc';
-  import type { AgentChoice, AiAnswer, AiContext, AiMode, AiOperation, AiOutcome, AiRecord, AiSessionSummary, ConfigOption, ReviewNote, Risk, ToolCall } from '../ipc';
+  import type { AgentChoice, AiAnswer, AiContext, AiMode, AiOperation, AiOutcome, AiRecord, AiSessionSummary, ConfigOption, DeliveryMode, QueuedPrompt, ReviewNote, Risk, ToolCall } from '../ipc';
   import { prefs } from '../settings/prefs.svelte';
+  import { editPrefs } from '../settings/edit.svelte';
+  import { alternateBusyMode, isAlternateBusySubmitKey, resolveComposerSubmit } from './requests';
   import { EFFORT_LEVELS } from '../settings/providers';
   import { notify } from '../ui/toast.svelte';
   import type { IconName } from '../ui/icons';
@@ -173,6 +175,12 @@
   let draft = $state('');
   let cancelling = $state(false);
   let creatingChat = $state(false);
+  const busySubmitMode = $derived<DeliveryMode>(prefs.value.ai.busy_submit ?? 'queue');
+  const altBusyMode = $derived<DeliveryMode>(alternateBusyMode(busySubmitMode));
+  const canEnqueue = $derived(chat.busy && !!chat.id && !chat.starting && !!agent);
+  const hasAcpSteer = $derived(
+    !!agentRef?.startsWith('acp:') && (chat.queue.some((item) => item.mode === 'steer') || (canEnqueue && busySubmitMode === 'steer')),
+  );
   const showStop = $derived(chat.busy || (hasActiveWork && !draft.trim()));
   const runningOp = $derived(chat.busy ? activeOperation(chat.items) : undefined);
   const statusText = $derived.by(() => {
@@ -277,12 +285,42 @@
   ];
   const agentGroups = capabilities.localAgents ? GROUPS : GROUPS.filter((group) => group.kind !== 'acp');
 
-  function send(): void {
+  function toggleBusySubmitMode(): void {
+    const next = altBusyMode;
+    void editPrefs((draftPrefs) => {
+      draftPrefs.ai.busy_submit = next;
+    });
+  }
+
+  async function editQueuedItem(item: QueuedPrompt): Promise<void> {
+    const removed = await chat.removeQueued(item.id);
+    if (!removed) return;
+    draft = draft.trim() ? `${item.text}\n${draft}` : item.text;
+    void tick().then(() => {
+      grow();
+      input?.focus();
+    });
+  }
+
+  function send(overrideMode?: DeliveryMode): void {
+    const decision = resolveComposerSubmit({
+      text: draft,
+      hasAgent: !!agent,
+      hasSession: !!chat.id,
+      busy: chat.busy,
+      starting: chat.starting,
+      defaultBusyMode: busySubmitMode,
+      overrideMode,
+    });
+    if (decision.action === 'none') return;
     const text = draft.trim();
-    if (!text || !chat.canSend || !agent) return;
     draft = '';
     following = true;
-    void chat.send(text, terminalPane?.sessionId ?? null);
+    if (decision.action === 'send') {
+      void chat.send(text, terminalPane?.sessionId ?? null);
+    } else if (decision.mode) {
+      void chat.enqueue(text, decision.mode, terminalPane?.sessionId ?? null);
+    }
     void tick().then(grow);
   }
 
@@ -291,6 +329,19 @@
       event.preventDefault();
       event.stopPropagation();
       return;
+    }
+    if (canEnqueue && draft.trim() && isAlternateBusySubmitKey(event, viewport.coarse)) {
+      event.preventDefault();
+      send(altBusyMode);
+      return;
+    }
+    if (!event.isComposing && event.key === 'Escape' && !draft && chat.queue.length > 0 && !slashOpen && !pickerOpen && !modeOpen) {
+      const last = chat.queue[chat.queue.length - 1];
+      if (last) {
+        event.preventDefault();
+        void editQueuedItem(last);
+        return;
+      }
     }
     if (shouldSendOnEnter(event, viewport.coarse)) {
       event.preventDefault();
@@ -970,7 +1021,40 @@
           {/if}
         </div>
       {/if}
-      <textarea bind:this={input} bind:value={draft} rows="1" enterkeyhint={enterKeyHint(viewport.coarse)} placeholder={fleet ? t('fleet.placeholder') : t('ai.placeholder', { host: hostInText })} aria-label={fleet ? t('fleet.placeholder') : t('ai.placeholder', { host: hostInText })} oninput={onInput} onkeydown={onKeydown}></textarea>
+      {#if chat.queue.length > 0}
+        <div class="queue-bar" role="region" aria-label={t('ai.queue.title')}>
+          {#each chat.queue as item (item.id)}
+            <div class="queue-item" class:steer={item.mode === 'steer'}>
+              <span class="queue-badge">{t(item.mode === 'steer' ? 'ai.queue.steer' : 'ai.queue.queued')}</span>
+              <span class="queue-text" title={item.text}>{item.text}</span>
+              <div class="queue-actions">
+                {#if !chat.busy && chat.canSend}
+                  <IconButton icon="up" small label={t('ai.queue.sendNow')} onclick={() => void chat.sendQueuedNow(item, terminalPane?.sessionId ?? null)} />
+                {:else if item.mode === 'queue'}
+                  <IconButton icon="up" small label={t('ai.queue.promote')} onclick={() => void chat.promoteQueued(item.id)} />
+                {/if}
+                <IconButton icon="edit" small label={t('ai.queue.edit')} onclick={() => void editQueuedItem(item)} />
+                <IconButton icon="close" small label={t('ai.queue.remove')} onclick={() => void chat.removeQueued(item.id)} />
+              </div>
+            </div>
+          {/each}
+          {#if agentRef?.startsWith('acp:') && chat.queue.some((item) => item.mode === 'steer')}
+            <p class="queue-hint">{t('ai.queue.acpSteerHint')}</p>
+          {/if}
+        </div>
+      {/if}
+      <textarea
+        bind:this={input}
+        bind:value={draft}
+        rows="1"
+        enterkeyhint={enterKeyHint(viewport.coarse)}
+        placeholder={canEnqueue
+          ? t(busySubmitMode === 'steer' ? 'ai.queue.placeholderSteer' : 'ai.queue.placeholderQueue')
+          : fleet ? t('fleet.placeholder') : t('ai.placeholder', { host: hostInText })}
+        aria-label={fleet ? t('fleet.placeholder') : t('ai.placeholder', { host: hostInText })}
+        oninput={onInput}
+        onkeydown={onKeydown}
+      ></textarea>
       <div class="card-foot">
         <div class="foot-controls">
           {#key chat}
@@ -1017,11 +1101,36 @@
             {/if}
           </div>
         </div>
-        {#if showStop}
-          <button type="button" class="send stop" disabled={cancelling} title={chat.busy ? t('ai.stop') : t('ai.stopAll')} aria-label={chat.busy ? t('ai.stop') : t('ai.stopAll')} onclick={() => void stopAll()}><Icon name="stop" size={11} /></button>
-        {:else}
-          <button type="button" class="send" title={t('ai.send')} aria-label={t('ai.send')} disabled={!draft.trim() || !chat.canSend || !agent} onclick={send}><Icon name="up" size={13} /></button>
-        {/if}
+        <div class="foot-actions">
+          {#if canEnqueue}
+            <button
+              type="button"
+              class="busy-mode-pill"
+              class:steer={busySubmitMode === 'steer'}
+              title={hasAcpSteer ? t('ai.queue.acpSteerHint') : t('ai.queue.toggleHint', { alt: t(`ai.busySubmit.${altBusyMode}`) })}
+              aria-label={t('ai.busySubmit')}
+              onclick={toggleBusySubmitMode}
+            >
+              {t(busySubmitMode === 'steer' ? 'ai.queue.steer' : 'ai.queue.queued')}
+            </button>
+            <button
+              type="button"
+              class="send"
+              class:steer={busySubmitMode === 'steer'}
+              title={t(busySubmitMode === 'steer' ? 'ai.queue.sendSteer' : 'ai.queue.sendQueue')}
+              aria-label={t(busySubmitMode === 'steer' ? 'ai.queue.sendSteer' : 'ai.queue.sendQueue')}
+              disabled={!draft.trim()}
+              onclick={() => send()}
+            >
+              <Icon name="up" size={13} />
+            </button>
+            <button type="button" class="send stop" disabled={cancelling} title={t('ai.stop')} aria-label={t('ai.stop')} onclick={() => void stopAll()}><Icon name="stop" size={11} /></button>
+          {:else if showStop}
+            <button type="button" class="send stop" disabled={cancelling} title={chat.busy ? t('ai.stop') : t('ai.stopAll')} aria-label={chat.busy ? t('ai.stop') : t('ai.stopAll')} onclick={() => void stopAll()}><Icon name="stop" size={11} /></button>
+          {:else}
+            <button type="button" class="send" title={t('ai.send')} aria-label={t('ai.send')} disabled={!draft.trim() || !chat.canSend || !agent} onclick={() => send()}><Icon name="up" size={13} /></button>
+          {/if}
+        </div>
       </div>
     </div>
   </div>
@@ -2170,6 +2279,101 @@
     background: var(--fg);
     box-shadow: none;
     color: var(--surface);
+  }
+  .send.steer {
+    background: var(--warning);
+    color: var(--surface);
+  }
+  .send.steer:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--warning) 86%, var(--fg));
+  }
+  .foot-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex: none;
+  }
+  .busy-mode-pill {
+    display: inline-flex;
+    align-items: center;
+    height: 22px;
+    padding: 0 7px;
+    border: none;
+    border-radius: var(--radius-pill);
+    background: var(--fill);
+    color: var(--fg-muted);
+    font: inherit;
+    font-size: var(--text-caption);
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      background-color var(--dur-fast) var(--ease-out),
+      color var(--dur-fast) var(--ease-out);
+  }
+  .busy-mode-pill:hover {
+    background: var(--fill-hover);
+    color: var(--fg);
+  }
+  .busy-mode-pill.steer {
+    background: var(--warning-soft);
+    color: var(--warning);
+  }
+  .queue-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 112px;
+    overflow-y: auto;
+    padding-bottom: 4px;
+    border-bottom: 1px solid var(--separator);
+  }
+  .queue-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    padding: 2px 4px;
+    border-radius: var(--radius-sm);
+    background: var(--fill);
+  }
+  .queue-item.steer {
+    background: var(--warning-soft);
+  }
+  .queue-badge {
+    flex: none;
+    padding: 1px 5px;
+    border-radius: var(--radius-pill);
+    background: var(--accent-softer);
+    color: var(--accent);
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1.4;
+  }
+  .queue-item.steer .queue-badge {
+    background: color-mix(in srgb, var(--warning) 18%, transparent);
+    color: var(--warning);
+  }
+  .queue-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--fg);
+    font-size: var(--text-footnote);
+  }
+  .queue-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 1px;
+    flex: none;
+  }
+  .queue-hint {
+    margin: 0;
+    padding: 0 4px;
+    color: var(--fg-muted);
+    font-size: 11px;
   }
   @media (pointer: coarse) {
     .approval-buttons button {
