@@ -32,21 +32,14 @@ printf '%s\n' "$ps_kind"
 echo '===ROVE_PS==='
 case "$ps_kind" in
     busybox)
-        # Preserve the header of either BusyBox format, and order RSS when present.
-        printf '%s\n' "$processes" | {
-            IFS= read -r header
-            printf '%s\n' "$header"
-            case "$header" in
-                *PPID*RSS*) sort -k4,4hr -k1,1n ;;
-                *) sort -k1,1n ;;
-            esac
-        } | head -n 301 | cut -b 1-1024
+        # Preserve the header of either BusyBox format; BusyBox sort often lacks -k/-h, and Rust sorts the parsed snapshot.
+        printf '%s\n' "$processes" | head -n 301 | cut -b 1-1024
         ;;
     *) printf '%s\n' "$processes" | head -n 300 | cut -b 1-1024 ;;
 esac
 if ports=$(ss -H -tunlp 2>/dev/null); then
     ports_kind=ss
-elif ports=$(netstat -tunlp 2>/dev/null); then
+elif ports=$(netstat -tunlp 2>/dev/null) || ports=$(netstat -tunl 2>/dev/null); then
     ports_kind=netstat
 elif command -v lsof >/dev/null 2>&1; then
     # lsof exits with status 1 when there are no matching sockets.
@@ -219,7 +212,18 @@ fn parse_busybox_row(columns: &[&str], mut rest: &str) -> Option<ProcessEntry> {
             "PPID" => process.ppid = value.parse().ok()?,
             "USER" | "UID" => process.user = value.to_owned(),
             "RSS" => process.rss_bytes = rss_bytes(value)?,
-            "STAT" | "S" => process.state = value.to_owned(),
+            "STAT" | "S" => {
+                let mut state = value.to_owned();
+                // OpenWrt BusyBox `ps w` can separate nice modifiers with a space (e.g. `S <`, `S N`).
+                let mut peek = rest;
+                if let Some(extra) = take_field(&mut peek) {
+                    if matches!(extra, "<" | "N") && !peek.trim_start().is_empty() {
+                        state.push_str(extra);
+                        rest = peek;
+                    }
+                }
+                process.state = state;
+            }
             "COMMAND" | "COMM" => process.name = value.to_owned(),
             _ => {}
         }
@@ -335,6 +339,7 @@ mod tests {
         for ps in [
             "PID USER TIME COMMAND\n21 root 0:02 /usr/sbin/sshd -D",
             "PID USER VSZ STAT COMMAND\n21 root 2320 S /usr/sbin/sshd -D",
+            "PID USER VSZ STAT COMMAND\n21 root 2320 S < /usr/sbin/sshd -D",
         ] {
             let sample = snapshot(1000, 0, "busybox", ps, "none", "");
             assert_eq!(sample.total_processes, 1);
@@ -342,6 +347,19 @@ mod tests {
             assert_eq!(sample.processes[0].cmdline, "/usr/sbin/sshd -D");
             assert_eq!(sample.processes[0].rss_bytes, 0);
         }
+
+        let openwrt_netstat = "Active Internet connections (only servers)\n\
+            Proto Recv-Q Send-Q Local Address           Foreign Address         State\n\
+            tcp        0      0 0.0.0.0:80              0.0.0.0:*               LISTEN\n\
+            tcp        0      0 :::22                   :::*                    LISTEN\n\
+            udp        0      0 0.0.0.0:53              0.0.0.0:*\n";
+        let openwrt_ports = snapshot(0, 1, "busybox", "", "netstat", openwrt_netstat);
+        assert_eq!(openwrt_ports.ports.len(), 3);
+        assert_eq!(openwrt_ports.ports[0].local_port, 22);
+        assert_eq!(openwrt_ports.ports[0].protocol, "tcp6");
+        assert_eq!(openwrt_ports.ports[1].local_port, 80);
+        assert_eq!(openwrt_ports.ports[2].local_port, 53);
+        assert_eq!(openwrt_ports.ports[2].state, "UNCONN");
     }
 
     #[test]

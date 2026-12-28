@@ -8,7 +8,7 @@ use rove_vault::HostOs;
 use crate::{SshConnection, SshError};
 
 /// Script run on the server; only reads.
-const SCRIPT: &str = "cat /etc/os-release 2>/dev/null; echo ---; uname -s 2>/dev/null; echo ---; \
+const SCRIPT: &str = "(cat /etc/os-release 2>/dev/null || cat /etc/openwrt_release 2>/dev/null); echo ---; uname -s 2>/dev/null; echo ---; \
 uname -r 2>/dev/null; \
 echo '==PVE=='; pveversion 2>/dev/null; \
 echo '==FNOS=='; [ -d /usr/trim ] && echo trim; \
@@ -158,6 +158,8 @@ fn parse(text: &str) -> Option<HostOs> {
     let mut id = None;
     let mut like = Vec::new();
     let mut name = String::new();
+    let mut distrib_id = None;
+    let mut distrib_description = String::new();
     for line in release.lines() {
         let Some((key, value)) = line.split_once('=') else {
             continue;
@@ -167,8 +169,16 @@ fn parse(text: &str) -> Option<HostOs> {
             "ID" => id = slug(value),
             "ID_LIKE" => like = value.split_whitespace().filter_map(slug).take(8).collect(),
             "PRETTY_NAME" => name = value.chars().take(100).collect(),
+            "DISTRIB_ID" => distrib_id = slug(value),
+            "DISTRIB_DESCRIPTION" => distrib_description = value.chars().take(100).collect(),
             _ => {}
         }
+    }
+    if id.is_none() {
+        id = distrib_id;
+    }
+    if name.is_empty() && !distrib_description.is_empty() {
+        name = distrib_description;
     }
     if let Some((detected, mut name)) = specialized_os(kernel, extra, id.as_deref(), &name) {
         if detected == "fnos" && name == "fnOS" && matches!(id.as_deref(), Some("fnos" | "trim")) {
@@ -228,6 +238,13 @@ mod tests {
         assert_eq!(parse(""), None);
         let odd = parse("ID='Open SUSE!'\n---\n").unwrap();
         assert_eq!(odd.id, "opensuse");
+
+        let openwrt = parse(
+            "DISTRIB_ID='Kwrt'\nDISTRIB_RELEASE='24.10.0'\nDISTRIB_DESCRIPTION='Kwrt 24.10.0 r28427'\n---\nLinux\n",
+        )
+        .unwrap();
+        assert_eq!(openwrt.id, "kwrt");
+        assert_eq!(openwrt.name, "Kwrt 24.10.0 r28427");
     }
     #[test]
     fn detects_proxmox_from_manager_or_kernel() {

@@ -90,6 +90,7 @@ const BY_ID: Record<string, { path: string; hex: string }> = {
   solus: siSolus,
   deepin: siDeepin,
   openwrt: siOpenwrt,
+  kwrt: siOpenwrt,
   alinux: siAlibabacloud,
   freebsd: siFreebsd,
   openbsd: siOpenbsd,
