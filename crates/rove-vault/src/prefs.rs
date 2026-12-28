@@ -578,6 +578,10 @@ pub struct FilePrefs {
     pub confirm_delete: bool,
     /// Prefers SSH `rm -rf` for deleting remote directories, falling back to SFTP if unavailable.
     pub fast_delete: bool,
+    /// Transfers directories as `.tar.gz` archives (remote pack/unpack + local unpack/pack).
+    pub compressed_folder_transfer: bool,
+    /// Automatically verifies SHA-256 checksums for transfers when supported.
+    pub verify_transfer_hash: bool,
 }
 
 impl Default for FilePrefs {
@@ -587,6 +591,8 @@ impl Default for FilePrefs {
             show_hidden: false,
             confirm_delete: true,
             fast_delete: false,
+            compressed_folder_transfer: false,
+            verify_transfer_hash: false,
         }
     }
 }

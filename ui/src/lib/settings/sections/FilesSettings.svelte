@@ -81,6 +81,28 @@
       />
     </div>
   </div>
+  <div class="form-row">
+    <span class="form-label">
+      {t('settings.compressedFolderTransfer')}
+      <small>{t('settings.compressedFolderTransferHint')}</small>
+    </span>
+    <Switch
+      label={t('settings.compressedFolderTransfer')}
+      checked={files.compressed_folder_transfer}
+      onchange={(checked) => void editPrefs((draft) => (draft.files.compressed_folder_transfer = checked))}
+    />
+  </div>
+  <div class="form-row">
+    <span class="form-label">
+      {t('settings.verifyTransferHash')}
+      <small>{t('settings.verifyTransferHashHint')}</small>
+    </span>
+    <Switch
+      label={t('settings.verifyTransferHash')}
+      checked={files.verify_transfer_hash}
+      onchange={(checked) => void editPrefs((draft) => (draft.files.verify_transfer_hash = checked))}
+    />
+  </div>
 </div>
 <p class="form-note">{t('settings.filesDeviceNote')}</p>
 

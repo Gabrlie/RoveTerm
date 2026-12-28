@@ -5024,11 +5024,13 @@ name = "rove-fs"
 version = "0.3.2"
 dependencies = [
  "async-trait",
+ "flate2",
  "futures",
  "parking_lot",
  "rove-kernel",
  "serde",
  "sha2 0.10.9",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

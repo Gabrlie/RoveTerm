@@ -5,13 +5,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rove_fs::{
-    Conflict, DirEntry, FileSystem, FsError, FsId, TextEditError, TextFile, TransferId,
-    TransferRequest, TransferState, TransferUpdate, read_text_file, remove_all, save_text_file,
-    validate_name,
+    Conflict, DirEntry, EntryKind, FileSystem, FsError, FsId, TextEditError, TextFile,
+    TransferContext, TransferId, TransferPhase, TransferRequest, TransferState, TransferUpdate,
+    extract_tar_gz_safe, install_extracted_dir, pack_dir_to_tar_gz, parse_sha256_marker,
+    read_text_file, remove_all, save_text_file, sha256_file, validate_name,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_rove_mobile::MobileBridgeExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::connect::{Source, with_connection};
 use crate::error::CommandError;
@@ -306,6 +308,368 @@ async fn transfer_remote_fs(
     fallback
 }
 
+fn path_basename(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(trimmed)
+        .to_owned()
+}
+
+fn ssh_to_fs_error(error: rove_ssh::SshError, path: &str) -> FsError {
+    match error {
+        rove_ssh::SshError::Channel(msg) if msg.contains("cancelled") => FsError::Cancelled,
+        other => FsError::Io(format!("{path}: {other}")),
+    }
+}
+
+async fn verify_pair_sha256(
+    ctx: &TransferContext,
+    connection: &Arc<rove_ssh::SshConnection>,
+    local_file: &str,
+    remote_file: &str,
+) -> Result<(), FsError> {
+    ctx.set_phase(TransferPhase::Verifying);
+    let local_path = PathBuf::from(local_file);
+    let cancel = ctx.cancel_token().clone();
+    let local_hash = tokio::task::spawn_blocking(move || sha256_file(&local_path, &cancel))
+        .await
+        .map_err(|e| FsError::Io(e.to_string()))??;
+    let remote_hash = rove_ssh::remote_sha256(connection, remote_file, ctx.cancel_token().clone())
+        .await
+        .map_err(|e| ssh_to_fs_error(e, remote_file))?
+        .ok_or_else(|| {
+            FsError::Io(format!(
+                "{remote_file}: remote SHA-256 verification tool (sha256sum/shasum) is unavailable"
+            ))
+        })?;
+    if local_hash != remote_hash {
+        return Err(FsError::Io(format!(
+            "{remote_file}: SHA-256 mismatch (expected {remote_hash}, got {local_hash})"
+        )));
+    }
+    Ok(())
+}
+
+async fn run_archive_or_verified_download(
+    ctx: TransferContext,
+    req: TransferRequest,
+    connection: Arc<rove_ssh::SshConnection>,
+    compressed_folder: bool,
+    verify_hash: bool,
+) -> Result<(), FsError> {
+    let top = tokio::select! {
+        () = ctx.cancel_token().cancelled() => return Err(FsError::Cancelled),
+        res = req.src.stat(&req.src_path) => res?,
+    };
+    if top.kind == EntryKind::Dir && compressed_folder {
+        let Some((dst_path, reservation)) = ctx.resolve_destination(&req, EntryKind::Dir).await?
+        else {
+            ctx.set_skipped();
+            return Ok(());
+        };
+        ctx.set_dst_path(dst_path.clone());
+        let Some(src_parent) = req.src.parent(&req.src_path) else {
+            drop(reservation);
+            return ctx.run_standard(&req).await;
+        };
+        let src_name = path_basename(&req.src_path);
+        let cmd = rove_ssh::build_tar_download_command(&src_parent, &src_name, verify_hash)
+            .map_err(|e| ssh_to_fs_error(e, &req.src_path))?;
+        let mut stream = match connection
+            .exec_stream(&cmd, ctx.cancel_token().clone())
+            .await
+        {
+            Ok(stream) => stream,
+            Err(rove_ssh::SshError::Channel(_)) => {
+                tracing::info!("SSH exec unavailable for compressed folder download; falling back to SFTP");
+                drop(reservation);
+                return ctx.run_standard(&req).await;
+            }
+            Err(error) => return Err(ssh_to_fs_error(error, &req.src_path)),
+        };
+
+        let dst_parent = Path::new(&dst_path)
+            .parent()
+            .ok_or_else(|| FsError::InvalidPath(dst_path.clone()))?
+            .to_path_buf();
+        let dst_name = path_basename(&dst_path);
+        let temp_archive = dst_parent.join(format!(".{dst_name}.{}.tar.gz.part", ctx.id()));
+        let staging_dir = dst_parent.join(format!(".{dst_name}.{}.extract", ctx.id()));
+
+        ctx.set_phase(TransferPhase::Transferring);
+        let mut out = tokio::fs::File::create(&temp_archive)
+            .await
+            .map_err(|e| FsError::from_io(&e, &temp_archive.to_string_lossy()))?;
+        let mut downloaded_bytes = 0u64;
+        let stream_write_res: Result<(), FsError> = async {
+            while let Some(chunk) = tokio::select! {
+                () = ctx.cancel_token().cancelled() => return Err(FsError::Cancelled),
+                next = stream.stdout.recv() => next,
+            } {
+                out.write_all(&chunk)
+                    .await
+                    .map_err(|e| FsError::from_io(&e, &temp_archive.to_string_lossy()))?;
+                let len = chunk.len() as u64;
+                downloaded_bytes += len;
+                ctx.add_bytes_done(len);
+            }
+            out.flush()
+                .await
+                .map_err(|e| FsError::from_io(&e, &temp_archive.to_string_lossy()))?;
+            Ok(())
+        }
+        .await;
+        drop(out);
+
+        if let Err(error) = stream_write_res {
+            let _ = tokio::fs::remove_file(&temp_archive).await;
+            return Err(error);
+        }
+
+        let exit = stream
+            .wait
+            .await
+            .map_err(|e| FsError::Io(e.to_string()))?
+            .map_err(|e| ssh_to_fs_error(e, &req.src_path))?;
+        let stderr = String::from_utf8_lossy(&exit.stderr).to_string();
+        if matches!(exit.code, Some(126 | 127)) && downloaded_bytes == 0 {
+            let _ = tokio::fs::remove_file(&temp_archive).await;
+            tracing::info!("remote tar unavailable for compressed download; falling back to SFTP");
+            drop(reservation);
+            return ctx.run_standard(&req).await;
+        }
+        if exit.code != Some(0) {
+            let _ = tokio::fs::remove_file(&temp_archive).await;
+            let detail = stderr.trim();
+            return Err(FsError::Io(if detail.is_empty() {
+                format!("{}: remote tar failed with exit code {:?}", req.src_path, exit.code)
+            } else {
+                format!("{}: {detail}", req.src_path)
+            }));
+        }
+
+        if verify_hash {
+            ctx.set_phase(TransferPhase::Verifying);
+            let Some(remote_hash) = parse_sha256_marker(&stderr, "ROVE_SHA256:") else {
+                let _ = tokio::fs::remove_file(&temp_archive).await;
+                return Err(FsError::Io(format!(
+                    "{}: remote SHA-256 verification tool (sha256sum/shasum) is unavailable",
+                    req.src_path
+                )));
+            };
+            let archive_clone = temp_archive.clone();
+            let cancel = ctx.cancel_token().clone();
+            let local_hash = tokio::task::spawn_blocking(move || sha256_file(&archive_clone, &cancel))
+                .await
+                .map_err(|e| FsError::Io(e.to_string()))??;
+            if local_hash != remote_hash {
+                let _ = tokio::fs::remove_file(&temp_archive).await;
+                return Err(FsError::Io(format!(
+                    "{}: archive SHA-256 mismatch (expected {remote_hash}, got {local_hash})",
+                    req.src_path
+                )));
+            }
+        }
+
+        ctx.set_phase(TransferPhase::Extracting);
+        let archive_clone = temp_archive.clone();
+        let stage_clone = staging_dir.clone();
+        let cancel = ctx.cancel_token().clone();
+        let extracted = tokio::task::spawn_blocking(move || {
+            extract_tar_gz_safe(&archive_clone, &stage_clone, &cancel)
+        })
+        .await
+        .map_err(|e| FsError::Io(e.to_string()))?;
+        let _ = tokio::fs::remove_file(&temp_archive).await;
+        let (files_extracted, unpacked_bytes) = match extracted {
+            Ok(stats) => stats,
+            Err(error) => {
+                let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+                return Err(error);
+            }
+        };
+
+        let extracted_root = {
+            let nested = staging_dir.join(&src_name);
+            if nested.is_dir() {
+                nested
+            } else {
+                staging_dir.clone()
+            }
+        };
+        let dst_final = PathBuf::from(&dst_path);
+        let conflict = req.conflict;
+        let cancel = ctx.cancel_token().clone();
+        let install_res = tokio::task::spawn_blocking(move || {
+            install_extracted_dir(&extracted_root, &dst_final, conflict, &cancel)
+        })
+        .await
+        .map_err(|e| FsError::Io(e.to_string()))?;
+        let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+        install_res?;
+
+        let total_bytes = unpacked_bytes.max(downloaded_bytes);
+        ctx.set_counts_done(files_extracted, total_bytes, files_extracted, total_bytes);
+        return Ok(());
+    }
+
+    ctx.run_standard(&req).await?;
+    if top.kind == EntryKind::File && verify_hash && !ctx.is_skipped() {
+        let local_dst = ctx.dst_path();
+        if let Err(error) = verify_pair_sha256(&ctx, &connection, &local_dst, &req.src_path).await {
+            let _ = tokio::fs::remove_file(&local_dst).await;
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+async fn run_archive_or_verified_upload(
+    ctx: TransferContext,
+    req: TransferRequest,
+    connection: Arc<rove_ssh::SshConnection>,
+    compressed_folder: bool,
+    verify_hash: bool,
+) -> Result<(), FsError> {
+    let top = tokio::select! {
+        () = ctx.cancel_token().cancelled() => return Err(FsError::Cancelled),
+        res = req.src.stat(&req.src_path) => res?,
+    };
+    if top.kind == EntryKind::Dir && compressed_folder {
+        let Some((dst_path, reservation)) = ctx.resolve_destination(&req, EntryKind::Dir).await?
+        else {
+            ctx.set_skipped();
+            return Ok(());
+        };
+        ctx.set_dst_path(dst_path.clone());
+        let Some(dst_parent) = req.dst.parent(&dst_path) else {
+            drop(reservation);
+            return ctx.run_standard(&req).await;
+        };
+        let dst_name = path_basename(&dst_path);
+        let temp_archive = std::env::temp_dir().join(format!("roveterm-upload-{}.tar.gz", ctx.id()));
+
+        let src_dir = PathBuf::from(&req.src_path);
+        let archive_clone = temp_archive.clone();
+        let root_name = dst_name.clone();
+        let cancel = ctx.cancel_token().clone();
+        let packed = tokio::task::spawn_blocking(move || {
+            pack_dir_to_tar_gz(&src_dir, &root_name, &archive_clone, &cancel)
+        })
+        .await
+        .map_err(|e| FsError::Io(e.to_string()))?;
+        let (files_packed, archive_bytes, local_sha256) = match packed {
+            Ok(info) => info,
+            Err(error) => {
+                let _ = tokio::fs::remove_file(&temp_archive).await;
+                return Err(error);
+            }
+        };
+
+        ctx.set_totals(files_packed, archive_bytes);
+        ctx.set_phase(TransferPhase::Transferring);
+        let cmd = rove_ssh::build_tar_upload_command(
+            &dst_parent,
+            verify_hash.then_some(local_sha256.as_str()),
+        )
+        .map_err(|e| ssh_to_fs_error(e, &dst_path))?;
+
+        let stream = match connection
+            .exec_stream(&cmd, ctx.cancel_token().clone())
+            .await
+        {
+            Ok(stream) => stream,
+            Err(rove_ssh::SshError::Channel(_)) => {
+                let _ = tokio::fs::remove_file(&temp_archive).await;
+                tracing::info!("SSH exec unavailable for compressed folder upload; falling back to SFTP");
+                drop(reservation);
+                return ctx.run_standard(&req).await;
+            }
+            Err(error) => {
+                let _ = tokio::fs::remove_file(&temp_archive).await;
+                return Err(ssh_to_fs_error(error, &dst_path));
+            }
+        };
+
+        let send_res: Result<(), FsError> = async {
+            let mut input = tokio::fs::File::open(&temp_archive)
+                .await
+                .map_err(|e| FsError::from_io(&e, &temp_archive.to_string_lossy()))?;
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = tokio::select! {
+                    () = ctx.cancel_token().cancelled() => return Err(FsError::Cancelled),
+                    res = input.read(&mut buf) => res.map_err(|e| FsError::from_io(&e, &temp_archive.to_string_lossy()))?,
+                };
+                if n == 0 {
+                    break;
+                }
+                tokio::select! {
+                    () = ctx.cancel_token().cancelled() => return Err(FsError::Cancelled),
+                    res = stream.stdin.write_all(&buf[..n]) => res.map_err(|e| ssh_to_fs_error(e, &dst_path))?,
+                }
+                ctx.add_bytes_done(n as u64);
+            }
+            stream
+                .stdin
+                .eof()
+                .await
+                .map_err(|e| ssh_to_fs_error(e, &dst_path))?;
+            Ok(())
+        }
+        .await;
+        let _ = tokio::fs::remove_file(&temp_archive).await;
+        send_res?;
+
+        if verify_hash {
+            ctx.set_phase(TransferPhase::Verifying);
+        } else {
+            ctx.set_phase(TransferPhase::Extracting);
+        }
+        let exit = stream
+            .wait
+            .await
+            .map_err(|e| FsError::Io(e.to_string()))?
+            .map_err(|e| ssh_to_fs_error(e, &dst_path))?;
+        let stderr = String::from_utf8_lossy(&exit.stderr).to_string();
+        if matches!(exit.code, Some(126 | 127)) {
+            tracing::info!("remote tar unavailable for compressed upload; falling back to SFTP");
+            drop(reservation);
+            return ctx.run_standard(&req).await;
+        }
+        if exit.code == Some(21) || stderr.contains("ROVE_HASH_UNAVAILABLE") {
+            return Err(FsError::Io(format!(
+                "{dst_path}: remote SHA-256 verification tool (sha256sum/shasum) is unavailable"
+            )));
+        }
+        if exit.code == Some(22) || stderr.contains("ROVE_HASH_MISMATCH") {
+            return Err(FsError::Io(format!(
+                "{dst_path}: remote archive SHA-256 mismatch; archive was not extracted"
+            )));
+        }
+        if exit.code != Some(0) {
+            let detail = stderr.trim();
+            return Err(FsError::Io(if detail.is_empty() {
+                format!("{dst_path}: remote tar extract failed with exit code {:?}", exit.code)
+            } else {
+                format!("{dst_path}: {detail}")
+            }));
+        }
+        ctx.set_counts_done(files_packed, archive_bytes, files_packed, archive_bytes);
+        return Ok(());
+    }
+
+    ctx.run_standard(&req).await?;
+    if top.kind == EntryKind::File && verify_hash && !ctx.is_skipped() {
+        let remote_dst = ctx.dst_path();
+        verify_pair_sha256(&ctx, &connection, &req.src_path, &remote_dst).await?;
+    }
+    Ok(())
+}
+
 /// Queues uploads of local files or directories into `remote_dir`.
 #[tauri::command]
 pub async fn transfer_upload(
@@ -321,17 +685,54 @@ pub async fn transfer_upload(
     for path in &local_paths {
         local_path(path)?;
     }
+    let remote_dir_valid = remote_path(&remote_dir)?.to_owned();
+    let file_prefs = state
+        .vault
+        .preferences()
+        .map(|prefs| prefs.files)
+        .unwrap_or_default();
+    let connection = state
+        .fs_connections
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&fsid).cloned());
     let remote = transfer_remote_fs(&state, fsid, remote).await;
     let local: Arc<dyn FileSystem> = state.local_fs.clone();
-    let ids = enqueue_all(
-        &state,
-        &local,
-        &local_paths,
-        &remote,
-        remote_path(&remote_dir)?,
-        conflict,
-        "upload",
-    );
+    let ids = if let Some(connection) = connection
+        .filter(|_| file_prefs.compressed_folder_transfer || file_prefs.verify_transfer_hash)
+    {
+        local_paths
+            .iter()
+            .map(|path| {
+                let connection = Arc::clone(&connection);
+                let compressed = file_prefs.compressed_folder_transfer;
+                let verify = file_prefs.verify_transfer_hash;
+                state.transfers.enqueue_custom(
+                    TransferRequest {
+                        src: local.clone(),
+                        src_path: path.clone(),
+                        dst: remote.clone(),
+                        dst_dir: remote_dir_valid.clone(),
+                        conflict,
+                        tag: "upload".to_owned(),
+                    },
+                    move |ctx, req| {
+                        run_archive_or_verified_upload(ctx, req, connection, compressed, verify)
+                    },
+                )
+            })
+            .collect()
+    } else {
+        enqueue_all(
+            &state,
+            &local,
+            &local_paths,
+            &remote,
+            &remote_dir_valid,
+            conflict,
+            "upload",
+        )
+    };
     for (path, id) in local_paths.iter().zip(ids.iter().copied()) {
         state.mobile_files.bind_transfer(path, id);
     }
@@ -369,8 +770,43 @@ pub async fn transfer_download(
         Some(dir) => local_path(&dir)?.to_owned(),
         None => download_dir(&app)?,
     };
+    let file_prefs = state
+        .vault
+        .preferences()
+        .map(|prefs| prefs.files)
+        .unwrap_or_default();
+    let connection = state
+        .fs_connections
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&fsid).cloned());
     let remote = transfer_remote_fs(&state, fsid, remote).await;
     let local: Arc<dyn FileSystem> = state.local_fs.clone();
+    if let Some(connection) = connection
+        .filter(|_| file_prefs.compressed_folder_transfer || file_prefs.verify_transfer_hash)
+    {
+        return Ok(remote_paths
+            .iter()
+            .map(|path| {
+                let connection = Arc::clone(&connection);
+                let compressed = file_prefs.compressed_folder_transfer;
+                let verify = file_prefs.verify_transfer_hash;
+                state.transfers.enqueue_custom(
+                    TransferRequest {
+                        src: remote.clone(),
+                        src_path: path.clone(),
+                        dst: local.clone(),
+                        dst_dir: local_dir.clone(),
+                        conflict,
+                        tag: "download".to_owned(),
+                    },
+                    move |ctx, req| {
+                        run_archive_or_verified_download(ctx, req, connection, compressed, verify)
+                    },
+                )
+            })
+            .collect());
+    }
     Ok(enqueue_all(
         &state,
         &remote,

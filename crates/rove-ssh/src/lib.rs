@@ -29,7 +29,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 pub use connection::{
-    ConnectOptions, ExecOutput, SshConnection, SshTransport, TransportDialer, Via,
+    ConnectOptions, ExecOutput, ExecStdin, ExecStream, ExecStreamExit, SshConnection, SshTransport,
+    TransportDialer, Via,
 };
 pub use forward::{ForwardState, ForwardStatus, Forwards};
 pub use hostkey::{
@@ -47,7 +48,10 @@ pub use rove_session::{
     CpuTimes, Disk, KillSignal, NetInterface, PortEntry, PortsNote, ProcessEntry, ProcessSnapshot,
     ServerStats,
 };
-pub use sftp::{FastRemoveOutcome, SftpFs, fast_remove};
+pub use sftp::{
+    FastRemoveOutcome, SftpFs, build_tar_download_command, build_tar_upload_command, fast_remove,
+    remote_sha256,
+};
 pub use shell_options::{ShellOptions, posix_single_quote};
 pub use sshconfig::{
     ImportReport, QuickTarget, SshConfigHost, import_ssh_config, parse_quick_connect,

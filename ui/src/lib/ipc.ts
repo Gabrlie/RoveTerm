@@ -357,6 +357,8 @@ export interface FilePrefs {
   show_hidden: boolean;
   confirm_delete: boolean;
   fast_delete: boolean;
+  compressed_folder_transfer: boolean;
+  verify_transfer_hash: boolean;
 }
 
 export type CpuDisplay = 'auto' | 'per_core' | 'summary';

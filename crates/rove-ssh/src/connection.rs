@@ -43,6 +43,49 @@ pub struct ExecOutput {
     pub truncated: bool,
 }
 
+/// Output of a completed [`SshConnection::exec_stream`] command.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExecStreamExit {
+    /// Exit status reported by the server, if any.
+    pub code: Option<i32>,
+    /// Bounded standard error output (up to 16 KiB).
+    pub stderr: Vec<u8>,
+}
+
+/// Binary stdin handle for a streaming SSH exec channel.
+pub struct ExecStdin {
+    writer: ChannelWriteHalf<client::Msg>,
+}
+
+impl ExecStdin {
+    /// Writes bytes to remote stdin in SSH-safe chunks.
+    pub async fn write_all(&self, data: &[u8]) -> Result<(), SshError> {
+        for chunk in data.chunks(32 * 1024) {
+            self.writer
+                .data_bytes(Bytes::copy_from_slice(chunk))
+                .await
+                .map_err(|error| SshError::Channel(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Sends EOF on remote stdin so commands reading stdin finish.
+    pub async fn eof(&self) -> Result<(), SshError> {
+        self.writer
+            .eof()
+            .await
+            .map_err(|error| SshError::Channel(error.to_string()))
+    }
+}
+
+/// Streaming SSH exec channel yielding binary stdout chunks while collecting bounded stderr and
+/// exit status.
+pub struct ExecStream {
+    pub stdin: ExecStdin,
+    pub stdout: mpsc::Receiver<Bytes>,
+    pub wait: tokio::task::JoinHandle<Result<ExecStreamExit, SshError>>,
+}
+
 /// How the transport to a server is established.
 pub enum Via {
     /// A TCP connection to the server.
@@ -608,6 +651,70 @@ impl SshConnection {
             self.target.location(),
             lease,
         ))
+    }
+
+    /// Runs one exec channel without buffering stdout in memory, streaming binary stdout over an
+    /// `mpsc::Receiver<Bytes>` while exposing stdin and exit metadata.
+    pub async fn exec_stream(
+        self: &Arc<Self>,
+        command: &str,
+        cancel: CancellationToken,
+    ) -> Result<ExecStream, SshError> {
+        const STDERR_LIMIT: usize = 16 * 1024;
+        let channel = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(SshError::Channel("command cancelled before execution".into())),
+            channel = self.handle.channel_open_session() => channel.map_err(channel_error)?,
+        };
+        let lease = self.lease();
+        channel.exec(true, command).await.map_err(channel_error)?;
+        let (mut reader, writer) = channel.split();
+        let (tx, rx) = mpsc::channel::<Bytes>(16);
+        let wait = tokio::spawn(async move {
+            let _lease = lease;
+            let mut exit = ExecStreamExit::default();
+            loop {
+                let message = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(SshError::Channel("command cancelled".into())),
+                    message = reader.wait() => match message { Some(message) => message, None => break },
+                };
+                match message {
+                    ChannelMsg::Data { data } => {
+                        let bytes = Bytes::copy_from_slice(&data);
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => return Err(SshError::Channel("command cancelled".into())),
+                            sent = tx.send(bytes) => {
+                                if sent.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    ChannelMsg::ExtendedData { data, ext: 1 } => {
+                        let room = STDERR_LIMIT.saturating_sub(exit.stderr.len());
+                        exit.stderr.extend_from_slice(&data[..data.len().min(room)]);
+                    }
+                    ChannelMsg::ExitStatus { exit_status } => {
+                        exit.code = i32::try_from(exit_status).ok();
+                    }
+                    ChannelMsg::Failure => {
+                        return Err(SshError::Channel(
+                            "the server refused to run the command".into(),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            drop(tx);
+            Ok(exit)
+        });
+        Ok(ExecStream {
+            stdin: ExecStdin { writer },
+            stdout: rx,
+            wait,
+        })
     }
 
     /// Runs `command` on the server without a PTY and collects its output. Output beyond `limit`

@@ -4,6 +4,7 @@
 //! systems addressed by [`FsId`]) and the [`TransferQueue`], which copies files and directory trees
 //! between any two file systems. SFTP is provided by `rove-ssh`. See `docs/subsystems/fs.md`.
 
+mod archive;
 mod local;
 mod replace;
 mod sessions;
@@ -17,6 +18,10 @@ use rove_kernel::{Context, Disposer, KernelError, Plugin, PluginConfig};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 
+pub use archive::{
+    extract_tar_gz_safe, hex_encode, install_extracted_dir, pack_dir_to_tar_gz,
+    parse_sha256_marker, sha256_file,
+};
 pub use local::LocalFs;
 pub use sessions::{FsId, FsSessions, FsSummary};
 pub use text::{
@@ -24,8 +29,8 @@ pub use text::{
     validate_text,
 };
 pub use transfer::{
-    Conflict, TransferConfig, TransferId, TransferPhase, TransferQueue, TransferRequest,
-    TransferState, TransferUpdate,
+    Conflict, TransferConfig, TransferContext, TransferId, TransferPhase, TransferQueue,
+    TransferRequest, TransferReservation, TransferState, TransferUpdate,
 };
 
 /// What a directory entry is. Symlinks are reported as such and not followed.

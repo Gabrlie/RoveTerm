@@ -755,6 +755,114 @@ impl FileSystem for SftpFs {
     }
 }
 
+/// Computes the remote file's lowercase hex SHA-256 digest using `sha256sum` or `shasum -a 256`.
+/// Returns `Ok(None)` when the server lacks both tools or disallows exec.
+pub async fn remote_sha256(
+    connection: &Arc<SshConnection>,
+    path: &str,
+    cancel: CancellationToken,
+) -> Result<Option<String>, SshError> {
+    if !path.starts_with('/') || path.contains('\0') {
+        return Err(SshError::Protocol(format!(
+            "invalid remote path for sha256: {path:?}"
+        )));
+    }
+    let quoted = posix_single_quote(path);
+    let inner = format!(
+        "(sha256sum -- {quoted} 2>/dev/null || shasum -a 256 -- {quoted} 2>/dev/null) | awk '{{print $1}}'"
+    );
+    let cmd = format!("sh -c {}", posix_single_quote(&inner));
+    let output = match connection
+        .exec_controlled(&cmd, 256, cancel, Some(Duration::from_secs(120)))
+        .await
+    {
+        Ok(output) => output,
+        Err(SshError::Channel(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let token = String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(Some(token))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Builds a POSIX shell command that streams a `.tar.gz` archive of `name` inside `parent` to
+/// stdout. When `with_hash` is true, tees the compressed stream through a temporary FIFO to
+/// compute SHA-256 without consuming extra remote disk space and prints `ROVE_SHA256:<hex>` on
+/// stderr.
+pub fn build_tar_download_command(
+    parent: &str,
+    name: &str,
+    with_hash: bool,
+) -> Result<String, SshError> {
+    if !parent.starts_with('/')
+        || parent.contains('\0')
+        || name.is_empty()
+        || name.contains(['/', '\0'])
+    {
+        return Err(SshError::Protocol("invalid remote archive target".into()));
+    }
+    let q_parent = posix_single_quote(parent);
+    let q_name = posix_single_quote(name);
+    let inner = if !with_hash {
+        format!("tar -czf - -C {q_parent} -- {q_name}")
+    } else {
+        format!(
+            "d=$(mktemp -d) || exit 1; \
+             trap 'rm -rf \"$d\"' EXIT HUP INT TERM; \
+             mkfifo \"$d/p\" || exit 1; \
+             (sha256sum < \"$d/p\" > \"$d/h\" 2>/dev/null || shasum -a 256 < \"$d/p\" > \"$d/h\" 2>/dev/null) & \
+             hp=$!; \
+             {{ tar -czf - -C {q_parent} -- {q_name}; printf '%s' \"$?\" > \"$d/rc\"; }} | tee \"$d/p\"; \
+             wait \"$hp\"; \
+             rc=$(cat \"$d/rc\" 2>/dev/null || echo 1); \
+             if [ -s \"$d/h\" ]; then printf 'ROVE_SHA256:%s\\n' \"$(awk '{{print $1}}' \"$d/h\")\" >&2; fi; \
+             exit \"$rc\""
+        )
+    };
+    Ok(format!("sh -c {}", posix_single_quote(&inner)))
+}
+
+/// Builds a POSIX shell command that receives a `.tar.gz` archive on stdin and extracts it into
+/// `dst_parent`. When `expected_sha256` is supplied, buffers the incoming archive into a remote
+/// temporary file and verifies SHA-256 *before* extracting, deleting the temp file on exit.
+pub fn build_tar_upload_command(
+    dst_parent: &str,
+    expected_sha256: Option<&str>,
+) -> Result<String, SshError> {
+    if !dst_parent.starts_with('/') || dst_parent.contains('\0') {
+        return Err(SshError::Protocol("invalid remote upload directory".into()));
+    }
+    let q_parent = posix_single_quote(dst_parent);
+    let inner = match expected_sha256 {
+        None => format!("mkdir -p -- {q_parent} && tar -xzf - -C {q_parent}"),
+        Some(expected) => {
+            if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(SshError::Protocol("invalid sha256 digest".into()));
+            }
+            let expected = expected.to_ascii_lowercase();
+            format!(
+                "mkdir -p -- {q_parent} || exit 1; \
+                 tmp=$(mktemp) || exit 1; \
+                 trap 'rm -f \"$tmp\"' EXIT HUP INT TERM; \
+                 cat > \"$tmp\" || exit 1; \
+                 got=$(sha256sum \"$tmp\" 2>/dev/null || shasum -a 256 \"$tmp\" 2>/dev/null); \
+                 got=$(printf '%s' \"$got\" | awk '{{print $1}}'); \
+                 if [ -z \"$got\" ]; then printf 'ROVE_HASH_UNAVAILABLE\\n' >&2; exit 21; fi; \
+                 if [ \"$got\" != '{expected}' ]; then printf 'ROVE_HASH_MISMATCH:%s\\n' \"$got\" >&2; exit 22; fi; \
+                 tar -xzf \"$tmp\" -C {q_parent}"
+            )
+        }
+    };
+    Ok(format!("sh -c {}", posix_single_quote(&inner)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -787,5 +895,18 @@ mod tests {
         let cmds = build_fast_remove_commands(&paths).unwrap();
         assert!(cmds.len() >= 2);
         assert!(cmds.iter().all(|c| c.starts_with("rm -rf -- ")));
+    }
+
+    #[test]
+    fn tar_command_builders_quote_and_validate() {
+        assert!(build_tar_download_command("rel", "dir", false).is_err());
+        assert!(build_tar_download_command("/tmp", "a/b", false).is_err());
+        let plain = build_tar_download_command("/tmp/my dir", "proj", false).unwrap();
+        assert!(plain.contains("tar -czf -"));
+        let hashed = build_tar_download_command("/tmp", "proj", true).unwrap();
+        assert!(hashed.contains("ROVE_SHA256:"));
+        let up = build_tar_upload_command("/data/dest", Some(&"a".repeat(64))).unwrap();
+        assert!(up.contains("ROVE_HASH_MISMATCH:"));
+        assert!(build_tar_upload_command("/data/dest", Some("bad")).is_err());
     }
 }

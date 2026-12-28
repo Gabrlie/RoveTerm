@@ -207,14 +207,109 @@ pub struct TransferQueue {
 type Reserved = Arc<Mutex<std::collections::HashSet<(String, String)>>>;
 
 /// Releases a reserved destination when the transfer ends.
-struct Reservation {
+pub struct TransferReservation {
     reserved: Reserved,
     key: (String, String),
 }
 
-impl Drop for Reservation {
+impl Drop for TransferReservation {
     fn drop(&mut self) {
         self.reserved.lock().remove(&self.key);
+    }
+}
+
+/// Context passed to custom transfer executors (such as compressed archive transfers) so they
+/// share the queue's concurrency budget, destination reservation, progress throttling, and
+/// cancellation with standard SFTP/local copies.
+pub struct TransferContext {
+    progress: Arc<ProgressSink>,
+    buffer: usize,
+    cancel: CancellationToken,
+    reserved: Reserved,
+}
+
+impl TransferContext {
+    pub fn id(&self) -> TransferId {
+        self.progress.id()
+    }
+
+    pub fn cancel_token(&self) -> &CancellationToken {
+        &self.cancel
+    }
+
+    pub fn set_phase(&self, phase: TransferPhase) {
+        self.progress.publish_now(|update| {
+            update.phase = phase;
+        });
+    }
+
+    pub fn set_dst_path(&self, dst_path: String) {
+        self.progress.publish_now(|update| {
+            update.dst_path = dst_path;
+        });
+    }
+
+    pub fn dst_path(&self) -> String {
+        self.progress.inner.lock().update.dst_path.clone()
+    }
+
+    pub fn is_skipped(&self) -> bool {
+        self.progress.inner.lock().update.skipped
+    }
+
+    pub fn set_skipped(&self) {
+        self.progress.publish_now(|update| {
+            update.skipped = true;
+        });
+    }
+
+    pub fn set_totals(&self, files_total: u64, bytes_total: u64) {
+        self.progress.publish_now(|update| {
+            update.files_total = files_total;
+            update.bytes_total = bytes_total;
+        });
+    }
+
+    pub fn add_bytes_done(&self, delta: u64) {
+        self.progress.update_throttled(|update| {
+            update.bytes_done += delta;
+        });
+    }
+
+    pub fn set_counts_done(&self, files_done: u64, bytes_done: u64, files_total: u64, bytes_total: u64) {
+        self.progress.publish_now(|update| {
+            update.files_done = files_done;
+            update.bytes_done = bytes_done;
+            update.files_total = files_total;
+            update.bytes_total = bytes_total;
+        });
+    }
+
+    /// Resolves and reserves the destination path for `request`, honoring `Conflict`.
+    pub async fn resolve_destination(
+        &self,
+        request: &TransferRequest,
+        src_kind: EntryKind,
+    ) -> Result<Option<(String, TransferReservation)>, FsError> {
+        let runner = Runner {
+            progress: self.progress.clone(),
+            buffer: self.buffer,
+            cancel: self.cancel.clone(),
+            reserved: self.reserved.clone(),
+        };
+        runner.destination(request, src_kind).await
+    }
+
+    /// Executes the standard tree/file copy path using this transfer's existing ID and progress.
+    pub async fn run_standard(&self, request: &TransferRequest) -> Result<(), FsError> {
+        let mut runner = Runner {
+            progress: self.progress.clone(),
+            buffer: self.buffer,
+            cancel: self.cancel.clone(),
+            reserved: self.reserved.clone(),
+        };
+        runner.set_state(TransferState::Running, TransferPhase::Scanning);
+        runner.run(request).await
     }
 }
 
@@ -309,6 +404,85 @@ impl TransferQueue {
                 None => Err(FsError::Cancelled),
             };
             runner.finish(result);
+        });
+        id
+    }
+
+    /// Queues a custom transfer executor while keeping full queue concurrency, progress events,
+    /// and cancellation semantics.
+    pub fn enqueue_custom<F, Fut>(&self, request: TransferRequest, work: F) -> TransferId
+    where
+        F: FnOnce(TransferContext, TransferRequest) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<(), FsError>> + Send + 'static,
+    {
+        let id = TransferId(Uuid::now_v7());
+        let update = TransferUpdate {
+            id,
+            tag: request.tag.clone(),
+            name: basename(&request.src_path),
+            src_label: request.src.label(),
+            src_path: request.src_path.clone(),
+            dst_label: request.dst.label(),
+            dst_path: String::new(),
+            state: TransferState::Queued,
+            phase: TransferPhase::Queued,
+            bytes_done: 0,
+            bytes_total: 0,
+            files_done: 0,
+            files_total: 0,
+            skipped: false,
+            error: None,
+        };
+        let cancel = CancellationToken::new();
+        self.jobs.lock().insert(
+            id,
+            Job {
+                update: update.clone(),
+                cancel: cancel.clone(),
+            },
+        );
+        self.events.emit(&update);
+        let progress = Arc::new(ProgressSink::new(
+            update,
+            self.jobs.clone(),
+            self.events.clone(),
+            Duration::from_millis(self.config.progress_interval_ms),
+        ));
+        let buffer = self.config.buffer_kib * 1024;
+        let reserved = self.reserved.clone();
+        let permits = self.permits.clone();
+        tokio::spawn(async move {
+            let permit = tokio::select! {
+                () = cancel.cancelled() => None,
+                permit = permits.acquire_owned() => permit.ok(),
+            };
+            let result = match permit {
+                Some(_permit) => {
+                    progress.publish_now(|u| {
+                        u.state = TransferState::Running;
+                        u.phase = TransferPhase::Scanning;
+                    });
+                    let ctx = TransferContext {
+                        progress: progress.clone(),
+                        buffer,
+                        cancel: cancel.clone(),
+                        reserved,
+                    };
+                    work(ctx, request).await
+                }
+                None => Err(FsError::Cancelled),
+            };
+            progress.publish_now(|update| {
+                update.phase = TransferPhase::Done;
+                update.state = match result {
+                    Ok(()) => TransferState::Done,
+                    Err(FsError::Cancelled) => TransferState::Cancelled,
+                    Err(error) => {
+                        update.error = Some(error);
+                        TransferState::Failed
+                    }
+                };
+            });
         });
         id
     }
@@ -530,7 +704,7 @@ impl Runner {
 
     /// Claims `path` on the destination for this transfer; `None` when another running transfer
     /// holds it.
-    fn reserve(&self, request: &TransferRequest, path: &str) -> Option<Reservation> {
+    fn reserve(&self, request: &TransferRequest, path: &str) -> Option<TransferReservation> {
         let path = if request.dst.folds_case() {
             path.to_lowercase()
         } else {
@@ -540,7 +714,7 @@ impl Runner {
         self.reserved
             .lock()
             .insert(key.clone())
-            .then(|| Reservation {
+            .then(|| TransferReservation {
                 reserved: self.reserved.clone(),
                 key,
             })
@@ -553,7 +727,7 @@ impl Runner {
         &self,
         request: &TransferRequest,
         src_kind: EntryKind,
-    ) -> Result<Option<(String, Reservation)>, FsError> {
+    ) -> Result<Option<(String, TransferReservation)>, FsError> {
         let dst = request.dst.as_ref();
         let name = self.progress.name();
         let path = child_path(dst, &request.dst_dir, &name)?;
@@ -587,7 +761,7 @@ impl Runner {
         &self,
         request: &TransferRequest,
         name: &str,
-    ) -> Result<Option<(String, Reservation)>, FsError> {
+    ) -> Result<Option<(String, TransferReservation)>, FsError> {
         let dst = request.dst.as_ref();
         for n in 1..=999 {
             let candidate = child_path(dst, &request.dst_dir, &numbered(name, n))?;
