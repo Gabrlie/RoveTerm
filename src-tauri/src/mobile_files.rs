@@ -350,6 +350,7 @@ mod tests {
             dst_label: String::new(),
             dst_path: String::new(),
             state,
+            phase: rove_fs::TransferPhase::Done,
             bytes_done: 0,
             bytes_total: 0,
             files_done: 0,

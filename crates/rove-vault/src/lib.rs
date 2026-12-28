@@ -9,6 +9,8 @@ mod crypto;
 mod forward;
 mod key_cache;
 mod keys;
+mod memory;
+pub use memory::{MAX_MEMORY, contains_secret_pattern, validate_memory_scope};
 mod model;
 mod notes;
 pub use notes::MAX_NOTES;

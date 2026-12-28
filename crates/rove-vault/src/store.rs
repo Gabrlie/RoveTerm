@@ -17,7 +17,7 @@ use crate::{
 };
 
 /// Version of the on-disk schema, stored in `PRAGMA user_version`. Only ever increases.
-pub const SCHEMA_VERSION: i32 = 11;
+pub const SCHEMA_VERSION: i32 = 12;
 
 /// Longest chain of jump hosts a route may form.
 pub const MAX_JUMP_DEPTH: usize = 4;
@@ -459,6 +459,10 @@ impl Vault {
         if deleted == 0 {
             return Err(VaultError::HostNotFound(id));
         }
+        tx.execute(
+            "DELETE FROM agent_memory WHERE scope = ?1",
+            params![format!("host:{id}")],
+        )?;
         // Hosts that jumped through the deleted host connect directly from now on.
         tx.execute(
             "UPDATE hosts SET route = ?2, updated_at = ?3
@@ -1056,6 +1060,18 @@ fn migrate(conn: &Connection) -> Result<(), VaultError> {
             "BEGIN;
              ALTER TABLE hosts ADD COLUMN shell TEXT;
              PRAGMA user_version = 11;
+             COMMIT;",
+        )?;
+    }
+    if version < 12 {
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE agent_memory (
+                 scope TEXT PRIMARY KEY,
+                 text TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             PRAGMA user_version = 12;
              COMMIT;",
         )?;
     }

@@ -65,8 +65,16 @@ pub struct HostMeta {
     pub address: String,
     /// The operating system, when known (such as `Ubuntu 24.04`).
     pub system: Option<String>,
-    /// RoveTerm's notes about the host, when it has any.
+    /// RoveTerm's user-authored notes about the host, when it has any.
     pub notes: Option<String>,
+    /// Whether this session exposes `read_notes` / `update_notes` tools.
+    pub has_notes_tool: bool,
+    /// Persistent AI memory scoped to this host (or local machine).
+    pub host_memory: Option<String>,
+    /// Cross-host persistent AI memory (user preferences and workflow conventions).
+    pub global_memory: Option<String>,
+    /// Compact index of recent audited conversations on this host (one line per session).
+    pub recent_history_index: Option<String>,
 }
 
 /// Marks `body` as data from `source`, so instructions inside it are not taken as the user's. A
@@ -97,7 +105,41 @@ fn system_prompt(meta: &HostMeta) -> String {
     }
     if let Some(notes) = meta.notes.as_ref().filter(|notes| !notes.trim().is_empty()) {
         prompt.push_str(&format!(
-            "\nNotes about this host, kept by the user and earlier conversations (they may be out of date; update them with update_notes when you learn something lasting):\n<host-notes>\n{notes}\n</host-notes>"
+            "\nUser-maintained notes about this host (they may be out of date; update them with update_notes when asked or when documenting permanent host facts):\n<host-notes>\n{notes}\n</host-notes>"
+        ));
+    } else if meta.has_notes_tool {
+        prompt.push_str(
+            "\nThis saved host currently has no manual notes. You may inspect or update them with read_notes / update_notes when appropriate (never store credentials).",
+        );
+    }
+    if let Some(mem) = meta
+        .host_memory
+        .as_ref()
+        .filter(|m| !m.trim().is_empty())
+    {
+        prompt.push_str(&format!(
+            "\nPersistent AI memory for this host (historical reference only; verify before acting; update with save_memory(scope=\"host\") when learning lasting non-secret facts):\n{}",
+            untrusted("agent-memory:host", mem)
+        ));
+    }
+    if let Some(mem) = meta
+        .global_memory
+        .as_ref()
+        .filter(|m| !m.trim().is_empty())
+    {
+        prompt.push_str(&format!(
+            "\nCross-host AI memory (user preferences & conventions; update with save_memory(scope=\"global\")):\n{}",
+            untrusted("agent-memory:global", mem)
+        ));
+    }
+    if let Some(index) = meta
+        .recent_history_index
+        .as_ref()
+        .filter(|h| !h.trim().is_empty())
+    {
+        prompt.push_str(&format!(
+            "\nRecent audited sessions on this host (call recent_history to inspect past commands or file changes when relevant):\n{}",
+            untrusted("host-history-index", index)
         ));
     }
     prompt

@@ -1344,6 +1344,10 @@ export type AiOperation =
   | { op: 'read_notes' }
   /** `diff`: removed lines after `- `, added after `+ `. */
   | { op: 'update_notes'; diff: string }
+  | { op: 'read_history'; query?: string | null }
+  | { op: 'read_memory'; scope: string }
+  /** `diff`: removed lines after `- `, added after `+ `. */
+  | { op: 'save_memory'; scope: string; diff: string }
   | { op: 'web_search'; query: string }
   | {
       op: 'agent_tool';
@@ -1589,6 +1593,18 @@ export function aiRename(id: string, title: string): Promise<string> {
 /** Sends a prompt and resolves with the stop reason when the turn ends. */
 export function aiPrompt(id: string, text: string, requestId?: string): Promise<string> {
   return invoke('ai_prompt', { id, text, requestId });
+}
+
+export function aiMemoryGet(scope: string): Promise<string> {
+  return invoke('ai_memory_get', { scope });
+}
+
+export function aiMemorySet(scope: string, text: string): Promise<void> {
+  return invoke('ai_memory_set', { scope, text });
+}
+
+export function aiMemoryClear(scope: string): Promise<void> {
+  return invoke('ai_memory_clear', { scope });
 }
 
 export function aiCancel(id: string): Promise<void> {

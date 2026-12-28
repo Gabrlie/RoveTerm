@@ -36,6 +36,12 @@ pub const KIND_COMPACTED: &str = "ai/compacted";
 pub const KIND_NOTES_READ: &str = "ai/notes_read";
 /// The agent replaced the host's notes (`operation.diff`).
 pub const KIND_NOTES_WRITE: &str = "ai/notes_write";
+/// The agent searched recent operation history on the host.
+pub const KIND_HISTORY_READ: &str = "ai/history_read";
+/// The agent read persistent AI memory.
+pub const KIND_MEMORY_READ: &str = "ai/memory_read";
+/// The agent updated persistent AI memory (`operation.diff`).
+pub const KIND_MEMORY_WRITE: &str = "ai/memory_write";
 /// The agent ran a web search (`operation.query`, `outcome.provider`, `outcome.results`).
 pub const KIND_WEB_SEARCH: &str = "ai/web_search";
 /// A reviewer looked at an operation before the user would have been asked (`payload.reviewer`,
@@ -244,7 +250,31 @@ pub fn transcript(records: &[(String, Value)]) -> Vec<Message> {
         }
     }
     let mut messages = Vec::new();
-    for (kind, payload) in records {
+    let start_at = if let Some((idx, summary)) = records
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(idx, (kind, payload))| {
+            if kind == KIND_COMPACTED {
+                payload
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| (idx, s))
+            } else {
+                None
+            }
+        }) {
+        messages.push(Message::User {
+            text: format!(
+                "<summary-of-earlier-conversation>\n{summary}\n</summary-of-earlier-conversation>"
+            ),
+        });
+        idx + 1
+    } else {
+        0
+    };
+    for (kind, payload) in &records[start_at..] {
         let text = |key: &str| payload.get(key).and_then(Value::as_str).unwrap_or("");
         let subject = || {
             let operation = &payload["operation"];
@@ -562,6 +592,9 @@ impl Auditor {
                     Operation::ReadTerminal => KIND_TERMINAL_READ,
                     Operation::ReadNotes => KIND_NOTES_READ,
                     Operation::UpdateNotes { .. } => KIND_NOTES_WRITE,
+                    Operation::ReadHistory { .. } => KIND_HISTORY_READ,
+                    Operation::ReadMemory { .. } => KIND_MEMORY_READ,
+                    Operation::SaveMemory { .. } => KIND_MEMORY_WRITE,
                     Operation::WebSearch { .. } => KIND_WEB_SEARCH,
                     Operation::AgentTool { .. } => KIND_TOOL_CALL,
                 };
@@ -897,6 +930,31 @@ mod tests {
             .map(|record| &record.payload["title"])
             .collect();
         assert_eq!(titles, [&json!("first question")]);
+    }
+
+    #[test]
+    fn transcript_restores_from_latest_compaction_summary() {
+        let records = vec![
+            (KIND_PROMPT.into(), json!({ "text": "very old prompt" })),
+            (KIND_MESSAGE.into(), json!({ "text": "very old reply" })),
+            (
+                KIND_COMPACTED.into(),
+                json!({ "summary": "Checked nginx and fixed upstream port 8080." }),
+            ),
+            (KIND_PROMPT.into(), json!({ "text": "now check logs" })),
+            (KIND_MESSAGE.into(), json!({ "text": "No errors in error.log." })),
+        ];
+        let messages = transcript(&records);
+        assert_eq!(messages.len(), 3);
+        assert!(matches!(
+            &messages[0],
+            Message::User { text } if text.contains("Checked nginx and fixed upstream port 8080.")
+        ));
+        assert!(matches!(&messages[1], Message::User { text } if text == "now check logs"));
+        assert!(matches!(
+            &messages[2],
+            Message::Assistant { text, .. } if text == "No errors in error.log."
+        ));
     }
 
     #[test]

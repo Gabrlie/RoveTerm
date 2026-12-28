@@ -204,6 +204,19 @@ pub trait NotesSource: Send + Sync {
     async fn write(&self, text: &str) -> Result<(), String>;
 }
 
+/// Read-only lookup over previous audited AI sessions on the same host.
+#[async_trait]
+pub trait HistorySource: Send + Sync {
+    async fn recent_history(&self, query: Option<&str>, limit: usize) -> Result<String, String>;
+}
+
+/// Persistent AI agent memory, separate from user-authored host notes.
+#[async_trait]
+pub trait MemorySource: Send + Sync {
+    async fn read(&self, scope: &str) -> Result<String, String>;
+    async fn write(&self, scope: &str, text: &str) -> Result<(), String>;
+}
+
 /// Settings of one session.
 #[derive(Debug, Clone, Default)]
 pub struct SessionSettings {
@@ -238,6 +251,10 @@ pub struct AiSession {
     terminal: OnceLock<Arc<dyn TerminalSource>>,
     /// The host's notes, for a saved host.
     notes: OnceLock<Arc<dyn NotesSource>>,
+    /// Audited history lookup for earlier sessions on this host.
+    history: OnceLock<Arc<dyn HistorySource>>,
+    /// Persistent AI agent memory (host/local + global).
+    memory: OnceLock<Arc<dyn MemorySource>>,
     /// External web search provider and default result count, when configured.
     web_search: std::sync::RwLock<Option<(Arc<dyn crate::search::WebSearchProvider>, usize)>>,
     /// The agent's tool calls by id, with every field reported so far: a permission request may
@@ -414,6 +431,8 @@ impl AiSession {
             commands: Default::default(),
             terminal: OnceLock::new(),
             notes: OnceLock::new(),
+            history: OnceLock::new(),
+            memory: OnceLock::new(),
             web_search: std::sync::RwLock::new(None),
             calls: Mutex::new(HashMap::new()),
             replaying: std::sync::atomic::AtomicBool::new(false),
@@ -665,6 +684,24 @@ impl AiSession {
         self.notes.get().is_some()
     }
 
+    /// Lets the agent search earlier audited sessions on this host.
+    pub fn set_history_source(&self, source: Arc<dyn HistorySource>) {
+        let _ = self.history.set(source);
+    }
+
+    pub fn has_history(&self) -> bool {
+        self.history.get().is_some()
+    }
+
+    /// Lets the agent read and update persistent AI memory.
+    pub fn set_memory_source(&self, source: Arc<dyn MemorySource>) {
+        let _ = self.memory.set(source);
+    }
+
+    pub fn has_memory(&self) -> bool {
+        self.memory.get().is_some()
+    }
+
     /// Configures or removes the session's external web search provider and default max results.
     pub fn set_web_search(
         &self,
@@ -806,6 +843,128 @@ impl AiSession {
             .begin(operation, "the user did not allow changing the notes")
             .await?;
         match source.write(text).await {
+            Ok(()) => {
+                let outcome = Outcome::Written {
+                    content: text.to_owned(),
+                    bytes: text.len(),
+                    sha256: sha256(text.as_bytes()),
+                    previous_sha256: Some(sha256(previous.as_bytes())),
+                    lines_before: previous.lines().count(),
+                    lines_after: text.lines().count(),
+                };
+                execution.finish(outcome);
+                Ok(())
+            }
+            Err(error) => {
+                execution.finish(Outcome::Failed {
+                    error: error.clone(),
+                });
+                Err(ClientError::invalid(error))
+            }
+        }
+    }
+
+    /// Reads audited historical operations from earlier sessions on this host.
+    pub async fn read_history(
+        &self,
+        query: Option<&str>,
+        limit: usize,
+    ) -> Result<String, ClientError> {
+        let source = self
+            .history
+            .get()
+            .ok_or_else(|| ClientError::invalid("operation history is unavailable"))?;
+        let cleaned = query.map(str::trim).filter(|q| !q.is_empty());
+        let operation = Operation::ReadHistory {
+            query: cleaned.map(str::to_owned),
+        };
+        let execution = self
+            .begin(operation, "the user did not allow reading operation history")
+            .await?;
+        match source.recent_history(cleaned, limit.clamp(1, 20)).await {
+            Ok(text) => {
+                let outcome = Outcome::Read {
+                    content: text.clone(),
+                    bytes: text.len(),
+                    sha256: sha256(text.as_bytes()),
+                    truncated: false,
+                };
+                execution.finish(outcome);
+                Ok(text)
+            }
+            Err(error) => {
+                execution.finish(Outcome::Failed {
+                    error: error.clone(),
+                });
+                Err(ClientError::new(acp::code::INTERNAL, error))
+            }
+        }
+    }
+
+    /// Reads persistent AI memory for `scope` (`"host"` or `"global"`).
+    pub async fn read_memory(&self, scope: &str) -> Result<String, ClientError> {
+        let source = self
+            .memory
+            .get()
+            .ok_or_else(|| ClientError::invalid("AI memory is unavailable"))?;
+        if !matches!(scope, "host" | "global") {
+            return Err(ClientError::invalid(
+                "memory scope must be \"host\" or \"global\"",
+            ));
+        }
+        let operation = Operation::ReadMemory {
+            scope: scope.to_owned(),
+        };
+        let execution = self
+            .begin(operation, "the user did not allow reading AI memory")
+            .await?;
+        match source.read(scope).await {
+            Ok(text) => {
+                let outcome = Outcome::Read {
+                    content: text.clone(),
+                    bytes: text.len(),
+                    sha256: sha256(text.as_bytes()),
+                    truncated: false,
+                };
+                execution.finish(outcome);
+                Ok(text)
+            }
+            Err(error) => {
+                execution.finish(Outcome::Failed {
+                    error: error.clone(),
+                });
+                Err(ClientError::new(acp::code::INTERNAL, error))
+            }
+        }
+    }
+
+    /// Replaces persistent AI memory for `scope` (`"host"` or `"global"`), refusing writes in
+    /// read-only restricted (unattended read-only) sessions.
+    pub async fn save_memory(&self, scope: &str, text: &str) -> Result<(), ClientError> {
+        let source = self
+            .memory
+            .get()
+            .ok_or_else(|| ClientError::invalid("AI memory is unavailable"))?;
+        if !matches!(scope, "host" | "global") {
+            return Err(ClientError::invalid(
+                "memory scope must be \"host\" or \"global\"",
+            ));
+        }
+        if self.read_only_scope.load(Ordering::Acquire) {
+            return Err(ClientError::new(
+                acp::code::INTERNAL,
+                "refused: this session is restricted to read-only operations",
+            ));
+        }
+        let previous = source.read(scope).await.unwrap_or_default();
+        let operation = Operation::SaveMemory {
+            scope: scope.to_owned(),
+            diff: crate::edit::diff(&previous, text),
+        };
+        let execution = self
+            .begin(operation, "the user did not allow saving AI memory")
+            .await?;
+        match source.write(scope, text).await {
             Ok(()) => {
                 let outcome = Outcome::Written {
                     content: text.to_owned(),

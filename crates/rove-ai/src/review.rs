@@ -190,6 +190,16 @@ pub(crate) fn describe_operation(operation: &Operation) -> String {
         Operation::UpdateNotes { diff } => {
             format!("change RoveTerm's notes about the host:\n{diff}")
         }
+        Operation::ReadHistory { query } => match query {
+            Some(q) if !q.trim().is_empty() => {
+                format!("read recent operation history on this host matching {q:?}")
+            }
+            _ => "read recent operation history on this host".to_owned(),
+        },
+        Operation::ReadMemory { scope } => format!("read AI memory ({scope})"),
+        Operation::SaveMemory { scope, diff } => {
+            format!("save AI memory ({scope}):\n{diff}")
+        }
         Operation::WebSearch { query } => format!("search the web: {query}"),
         Operation::AgentTool {
             title,

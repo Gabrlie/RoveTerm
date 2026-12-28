@@ -1750,8 +1750,344 @@ impl rove_ai::session::NotesSource for VaultNotes {
     }
 }
 
-/// Lets `session` keep the notes of `context`'s host, when it is a saved host.
+/// Lets `session` keep the notes of `context`'s host, when it is a saved host, and attaches
+/// audited host history lookup + persistent AI agent memory.
 pub(crate) fn attach_notes(state: &AppState, session: &AiSession, context: &AiContext) {
+    attach_context_sources(state, session, context, None);
+}
+
+fn memory_host_scope(context: &AiContext) -> Option<String> {
+    match context {
+        AiContext::Host { host_id } => host_id
+            .parse::<rove_vault::HostId>()
+            .ok()
+            .map(|id| format!("host:{id}")),
+        AiContext::Local => Some("local".into()),
+        AiContext::Fleet | AiContext::Quick { .. } => None,
+    }
+}
+
+struct VaultMemorySource {
+    vault: Arc<rove_vault::Vault>,
+    host_scope: Option<String>,
+}
+
+#[async_trait]
+impl rove_ai::session::MemorySource for VaultMemorySource {
+    async fn read(&self, scope: &str) -> Result<String, String> {
+        let key = match scope {
+            "global" => "global",
+            "host" => match self.host_scope.as_deref() {
+                Some(key) => key,
+                None => return Ok(String::new()),
+            },
+            _ => return Err("memory scope must be \"host\" or \"global\"".into()),
+        };
+        self.vault.agent_memory(key).map_err(|e| e.to_string())
+    }
+
+    async fn write(&self, scope: &str, text: &str) -> Result<(), String> {
+        let key = match scope {
+            "global" => "global",
+            "host" => self
+                .host_scope
+                .as_deref()
+                .ok_or_else(|| "host memory is available for saved hosts and local machine only".to_owned())?,
+            _ => return Err("memory scope must be \"host\" or \"global\"".into()),
+        };
+        self.vault
+            .set_agent_memory(key, text)
+            .map_err(|e| e.to_string())
+    }
+}
+
+struct JournalHistorySource {
+    journal: Arc<dyn JournalStore>,
+    context: Value,
+    exclude_session: Option<String>,
+}
+
+#[async_trait]
+impl rove_ai::session::HistorySource for JournalHistorySource {
+    async fn recent_history(&self, query: Option<&str>, limit: usize) -> Result<String, String> {
+        summarize_host_history(
+            self.journal.as_ref(),
+            &self.context,
+            self.exclude_session.as_deref(),
+            query,
+            limit,
+            false,
+        )
+    }
+}
+
+fn clip_str(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let prefix: String = trimmed.chars().take(max_chars).collect();
+    format!("{prefix}…")
+}
+
+fn format_ts_short(ms: i64) -> String {
+    jiff::Timestamp::from_millisecond(ms)
+        .map(|ts| ts.strftime("%Y-%m-%d %H:%M UTC").to_string())
+        .unwrap_or_else(|_| ms.to_string())
+}
+
+fn summarize_host_history(
+    journal: &dyn JournalStore,
+    context: &Value,
+    exclude_session: Option<&str>,
+    query: Option<&str>,
+    limit: usize,
+    compact_index: bool,
+) -> Result<String, String> {
+    use std::collections::HashSet;
+
+    let deleted: HashSet<String> = journal
+        .read(&JournalQuery {
+            kind: Some(audit::KIND_DELETED.to_owned()),
+            limit: Some(1000),
+            newest_first: true,
+            ..JournalQuery::default()
+        })
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter_map(|rec| {
+            rec.payload
+                .get("session")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+
+    let started = journal
+        .read(&JournalQuery {
+            kind: Some(audit::KIND_STARTED.to_owned()),
+            limit: Some(250),
+            newest_first: true,
+            ..JournalQuery::default()
+        })
+        .map_err(|e| e.to_string())?;
+
+    let mut seen = HashSet::new();
+    let mut candidates = Vec::new();
+    let scan_cap = if query.is_some() { 30 } else { limit.clamp(1, 20) };
+    for rec in started {
+        let Some(sid) = rec.session_id else {
+            continue;
+        };
+        if exclude_session == Some(sid.as_str()) || deleted.contains(&sid) || !seen.insert(sid.clone()) {
+            continue;
+        }
+        if rec.payload.get("parent").and_then(Value::as_str).is_some() {
+            continue;
+        }
+        if rec.payload.get("context") != Some(context) {
+            continue;
+        }
+        candidates.push((sid, rec.ts));
+        if candidates.len() >= scan_cap {
+            break;
+        }
+    }
+
+    let query_lower = query
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(str::to_ascii_lowercase);
+    let max_bytes = if compact_index { 1200 } else { 8 * 1024 };
+    let mut out = String::new();
+    let mut matched = 0usize;
+
+    for (sid, started_ts) in candidates {
+        let records = journal
+            .read(&JournalQuery {
+                session_id: Some(sid.clone()),
+                limit: Some(400),
+                ..JournalQuery::default()
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut title = String::new();
+        let mut first_prompt = String::new();
+        let mut last_ts = started_ts;
+        let mut protected = false;
+        let mut commands = Vec::new();
+        let mut edited_files = Vec::new();
+        let mut compacted_summary = String::new();
+        let mut last_reply = String::new();
+        let mut command_count = 0usize;
+        let mut edit_count = 0usize;
+
+        for rec in &records {
+            last_ts = last_ts.max(rec.ts);
+            if rec.payload.get("private_ref").is_some()
+                || rec.payload.get("private_text").and_then(Value::as_bool) == Some(true)
+            {
+                protected = true;
+            }
+            if rec
+                .payload
+                .get("reasons")
+                .or_else(|| rec.payload.pointer("/assessment/reasons"))
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .any(|r| r.get("code").and_then(Value::as_str) == Some("read_secret"))
+                })
+            {
+                protected = true;
+            }
+            match rec.kind.as_str() {
+                audit::KIND_RENAMED => {
+                    if let Some(t) = rec.payload.get("title").and_then(Value::as_str)
+                        && !t.trim().is_empty()
+                    {
+                        title = t.trim().to_owned();
+                    }
+                }
+                audit::KIND_PROMPT => {
+                    if first_prompt.is_empty()
+                        && let Some(t) = rec.payload.get("text").and_then(Value::as_str)
+                    {
+                        first_prompt = audit::title_of(t);
+                    }
+                }
+                audit::KIND_COMPACTED => {
+                    if let Some(s) = rec.payload.get("summary").and_then(Value::as_str)
+                        && !s.trim().is_empty()
+                    {
+                        compacted_summary = clip_str(s, 300);
+                    }
+                }
+                audit::KIND_COMMAND => {
+                    command_count += 1;
+                    if let Some(cmd) = rec
+                        .payload
+                        .pointer("/operation/command")
+                        .and_then(Value::as_str)
+                    {
+                        let code = rec
+                            .payload
+                            .pointer("/outcome/exit_code")
+                            .and_then(Value::as_i64)
+                            .map(|c| format!("exit {c}"))
+                            .unwrap_or_else(|| {
+                                rec.payload
+                                    .pointer("/outcome/result")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("done")
+                                    .to_owned()
+                            });
+                        if commands.len() < 8 {
+                            commands.push(format!("`{}` ({code})", clip_str(cmd, 100)));
+                        }
+                    }
+                }
+                audit::KIND_FILE_WRITE => {
+                    edit_count += 1;
+                    if let Some(path) = rec
+                        .payload
+                        .pointer("/operation/path")
+                        .and_then(Value::as_str)
+                        && edited_files.len() < 8
+                        && !edited_files.iter().any(|p| p == path)
+                    {
+                        edited_files.push(path.to_owned());
+                    }
+                }
+                audit::KIND_MESSAGE => {
+                    if let Some(t) = rec.payload.get("text").and_then(Value::as_str)
+                        && !t.trim().is_empty()
+                    {
+                        last_reply = clip_str(t, 220);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if title.is_empty() {
+            title = first_prompt;
+        }
+        if title.is_empty() && command_count == 0 && edit_count == 0 {
+            continue;
+        }
+        if title.is_empty() {
+            title = "(untitled session)".into();
+        }
+
+        let block = if compact_index {
+            if protected {
+                format!(
+                    "- [{}] {} (cmds: {}, edits: {}, protected)\n",
+                    format_ts_short(last_ts),
+                    clip_str(&title, 60),
+                    command_count,
+                    edit_count
+                )
+            } else {
+                format!(
+                    "- [{}] {} (cmds: {}, edits: {})\n",
+                    format_ts_short(last_ts),
+                    clip_str(&title, 60),
+                    command_count,
+                    edit_count
+                )
+            }
+        } else if protected {
+            format!(
+                "### [{}] {}\n- Protected session (sensitive details omitted): {} command(s), {} file edit(s).\n\n",
+                format_ts_short(last_ts),
+                clip_str(&title, 80),
+                command_count,
+                edit_count
+            )
+        } else {
+            let mut section = format!("### [{}] {}\n", format_ts_short(last_ts), clip_str(&title, 80));
+            if !compacted_summary.is_empty() {
+                section.push_str(&format!("- Summary: {compacted_summary}\n"));
+            }
+            if !commands.is_empty() {
+                section.push_str(&format!("- Commands: {}\n", commands.join("; ")));
+            }
+            if !edited_files.is_empty() {
+                section.push_str(&format!("- Files modified: {}\n", edited_files.join(", ")));
+            }
+            if !last_reply.is_empty() {
+                section.push_str(&format!("- Conclusion: {last_reply}\n"));
+            }
+            section.push('\n');
+            section
+        };
+
+        if let Some(ref q) = query_lower {
+            if !block.to_ascii_lowercase().contains(q) {
+                continue;
+            }
+        }
+        if out.len() + block.len() > max_bytes {
+            break;
+        }
+        out.push_str(&block);
+        matched += 1;
+        if matched >= limit {
+            break;
+        }
+    }
+
+    Ok(out)
+}
+
+pub(crate) fn attach_context_sources(
+    state: &AppState,
+    session: &AiSession,
+    context: &AiContext,
+    current_session_id: Option<&str>,
+) {
     if let AiContext::Host { host_id } = context
         && let Ok(host) = host_id.parse()
     {
@@ -1760,6 +2096,41 @@ pub(crate) fn attach_notes(state: &AppState, session: &AiSession, context: &AiCo
             host,
         }));
     }
+    if let Ok(ctx_val) = serde_json::to_value(context)
+        && !matches!(context, AiContext::Fleet)
+    {
+        session.set_history_source(Arc::new(JournalHistorySource {
+            journal: state.journal.clone(),
+            context: ctx_val,
+            exclude_session: current_session_id.map(str::to_owned),
+        }));
+    }
+    session.set_memory_source(Arc::new(VaultMemorySource {
+        vault: state.vault.clone(),
+        host_scope: memory_host_scope(context),
+    }));
+}
+
+/// Reads persistent AI memory for `scope` (`"global"`, `"local"`, or `"host:<HostId>"`).
+#[tauri::command]
+pub fn ai_memory_get(state: State<'_, AppState>, scope: String) -> Result<String, CommandError> {
+    Ok(state.vault.agent_memory(&scope)?)
+}
+
+/// Replaces persistent AI memory for `scope`.
+#[tauri::command]
+pub fn ai_memory_set(
+    state: State<'_, AppState>,
+    scope: String,
+    text: String,
+) -> Result<(), CommandError> {
+    Ok(state.vault.set_agent_memory(&scope, &text)?)
+}
+
+/// Clears persistent AI memory for `scope`.
+#[tauri::command]
+pub fn ai_memory_clear(state: State<'_, AppState>, scope: String) -> Result<(), CommandError> {
+    Ok(state.vault.clear_agent_memory(&scope)?)
 }
 
 /// The session's host and what the assistant is told about it.
@@ -1769,13 +2140,35 @@ fn host_of(
     context: &AiContext,
 ) -> Result<(Arc<dyn Host>, HostMeta, PathBuf), CommandError> {
     check_context_supported(context, cfg!(mobile))?;
+    let global_memory = state
+        .vault
+        .agent_memory("global")
+        .ok()
+        .filter(|m| !m.trim().is_empty());
+    let history_index = if !matches!(context, AiContext::Fleet) {
+        serde_json::to_value(context)
+            .ok()
+            .and_then(|ctx| summarize_host_history(state.journal.as_ref(), &ctx, None, None, 5, true).ok())
+            .filter(|idx| !idx.trim().is_empty())
+    } else {
+        None
+    };
     Ok(match context {
         AiContext::Local => {
+            let host_memory = state
+                .vault
+                .agent_memory("local")
+                .ok()
+                .filter(|m| !m.trim().is_empty());
             let meta = HostMeta {
                 name: "this computer".into(),
                 address: "local".into(),
                 system: Some(std::env::consts::OS.into()),
                 notes: None,
+                has_notes_tool: false,
+                host_memory,
+                global_memory,
+                recent_history_index: history_index,
             };
             (
                 Arc::new(LocalHost),
@@ -1787,6 +2180,11 @@ fn host_of(
             let host = state.vault.host(host_id.parse()?)?;
             let target = host_target(state, &host)?;
             let label = format!("{} ({}@{})", host.name, target.username, target.hostname);
+            let host_memory = state
+                .vault
+                .agent_memory(&format!("host:{}", host.id))
+                .ok()
+                .filter(|m| !m.trim().is_empty());
             let meta = HostMeta {
                 name: host.name.clone(),
                 address: format!("{}@{}:{}", target.username, target.hostname, target.port),
@@ -1802,6 +2200,10 @@ fn host_of(
                     .host_notes(host.id)
                     .ok()
                     .filter(|notes| !notes.is_empty()),
+                has_notes_tool: true,
+                host_memory,
+                global_memory,
+                recent_history_index: history_index,
             };
             let source = Arc::new(Pooled::Saved {
                 app: app.clone(),
@@ -1821,6 +2223,10 @@ fn host_of(
                 address: "fleet".into(),
                 system: None,
                 notes: None,
+                has_notes_tool: false,
+                host_memory: None,
+                global_memory,
+                recent_history_index: None,
             },
             state.ai.workspace.clone(),
         ),
@@ -1832,6 +2238,10 @@ fn host_of(
                 address: label.clone(),
                 system: None,
                 notes: None,
+                has_notes_tool: false,
+                host_memory: None,
+                global_memory,
+                recent_history_index: history_index,
             };
             let source = Arc::new(Pooled::Live {
                 ssh: state.ssh.clone(),
@@ -1951,7 +2361,7 @@ pub async fn ai_start(
     };
     let session = Arc::new(AiSession::new(host.clone(), settings, sink));
     session.set_reviewer(reviewer_for(state.inner(), &prefs, &agent));
-    attach_notes(state.inner(), &session, &context);
+    attach_context_sources(state.inner(), &session, &context, Some(&id));
     if let Some(terminal) = terminal {
         let id: SessionId = terminal.parse()?;
         session.set_terminal_source(Arc::new(Screen {
@@ -3385,6 +3795,9 @@ fn open_private_records(
             | audit::KIND_TERMINAL_READ
             | audit::KIND_NOTES_READ
             | audit::KIND_NOTES_WRITE
+            | audit::KIND_HISTORY_READ
+            | audit::KIND_MEMORY_READ
+            | audit::KIND_MEMORY_WRITE
             | audit::KIND_TOOL_CALL => false,
             _ => continue,
         };
@@ -4552,5 +4965,128 @@ mod history_tests {
                 "claude auth login"
             })
         );
+    }
+
+    #[test]
+    fn host_history_summarizes_filters_and_protects_private_and_deleted_sessions() {
+        let journal = rove_journal::SqliteJournal::open_in_memory().unwrap();
+        let ctx = serde_json::json!({ "kind": "host", "host_id": "h-1" });
+        let other_ctx = serde_json::json!({ "kind": "host", "host_id": "h-2" });
+
+        // Normal session on h-1
+        journal
+            .append(rove_journal::NewRecord {
+                kind: audit::KIND_STARTED.into(),
+                session_id: Some("s-normal".into()),
+                payload: serde_json::json!({ "context": ctx }),
+            })
+            .unwrap();
+        journal
+            .append(rove_journal::NewRecord {
+                kind: audit::KIND_PROMPT.into(),
+                session_id: Some("s-normal".into()),
+                payload: serde_json::json!({ "text": "Fix nginx 502" }),
+            })
+            .unwrap();
+        journal
+            .append(rove_journal::NewRecord {
+                kind: audit::KIND_COMMAND.into(),
+                session_id: Some("s-normal".into()),
+                payload: serde_json::json!({
+                    "operation": { "op": "command", "command": "systemctl restart nginx" },
+                    "outcome": { "result": "command", "exit_code": 0 }
+                }),
+            })
+            .unwrap();
+        journal
+            .append(rove_journal::NewRecord {
+                kind: audit::KIND_FILE_WRITE.into(),
+                session_id: Some("s-normal".into()),
+                payload: serde_json::json!({
+                    "operation": { "op": "edit_file", "path": "/etc/nginx/nginx.conf" },
+                    "outcome": { "result": "written" }
+                }),
+            })
+            .unwrap();
+
+        // Protected session on h-1 (read_secret)
+        journal
+            .append(rove_journal::NewRecord {
+                kind: audit::KIND_STARTED.into(),
+                session_id: Some("s-secret".into()),
+                payload: serde_json::json!({ "context": ctx }),
+            })
+            .unwrap();
+        journal
+            .append(rove_journal::NewRecord {
+                kind: audit::KIND_PROMPT.into(),
+                session_id: Some("s-secret".into()),
+                payload: serde_json::json!({ "text": "Inspect .env" }),
+            })
+            .unwrap();
+        journal
+            .append(rove_journal::NewRecord {
+                kind: audit::KIND_COMMAND.into(),
+                session_id: Some("s-secret".into()),
+                payload: serde_json::json!({
+                    "private_text": true,
+                    "operation": { "op": "command", "command": "cat /app/.env" },
+                    "outcome": { "result": "command", "exit_code": 0 }
+                }),
+            })
+            .unwrap();
+
+        // Deleted session on h-1
+        journal
+            .append(rove_journal::NewRecord {
+                kind: audit::KIND_STARTED.into(),
+                session_id: Some("s-deleted".into()),
+                payload: serde_json::json!({ "context": ctx }),
+            })
+            .unwrap();
+        journal
+            .append(rove_journal::NewRecord {
+                kind: audit::KIND_PROMPT.into(),
+                session_id: Some("s-deleted".into()),
+                payload: serde_json::json!({ "text": "Deleted task" }),
+            })
+            .unwrap();
+        journal
+            .append(rove_journal::NewRecord {
+                kind: audit::KIND_DELETED.into(),
+                session_id: None,
+                payload: serde_json::json!({ "session": "s-deleted" }),
+            })
+            .unwrap();
+
+        // Different host h-2
+        journal
+            .append(rove_journal::NewRecord {
+                kind: audit::KIND_STARTED.into(),
+                session_id: Some("s-other".into()),
+                payload: serde_json::json!({ "context": other_ctx }),
+            })
+            .unwrap();
+        journal
+            .append(rove_journal::NewRecord {
+                kind: audit::KIND_PROMPT.into(),
+                session_id: Some("s-other".into()),
+                payload: serde_json::json!({ "text": "Other host work" }),
+            })
+            .unwrap();
+
+        let detailed = summarize_host_history(&journal, &ctx, None, None, 10, false).unwrap();
+        assert!(detailed.contains("Fix nginx 502"));
+        assert!(detailed.contains("systemctl restart nginx"));
+        assert!(detailed.contains("/etc/nginx/nginx.conf"));
+        assert!(detailed.contains("Protected session"));
+        assert!(!detailed.contains("cat /app/.env"));
+        assert!(!detailed.contains("Deleted task"));
+        assert!(!detailed.contains("Other host work"));
+
+        let filtered =
+            summarize_host_history(&journal, &ctx, None, Some("nginx.conf"), 10, false).unwrap();
+        assert!(filtered.contains("Fix nginx 502"));
+        assert!(!filtered.contains("Inspect .env"));
     }
 }

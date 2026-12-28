@@ -57,6 +57,9 @@ export const OPERATION_ICONS: Record<AiOperation['op'], IconName> = {
   list_dir: 'folder',
   read_notes: 'snippets',
   update_notes: 'snippets',
+  read_history: 'history',
+  read_memory: 'brain',
+  save_memory: 'brain',
   web_search: 'search',
   agent_tool: 'command',
 };
@@ -286,6 +289,11 @@ export function subject(operation: AiOperation): string {
     case 'read_notes':
     case 'update_notes':
       return '';
+    case 'read_history':
+      return operation.query ?? '';
+    case 'read_memory':
+    case 'save_memory':
+      return operation.scope;
     case 'web_search':
       return operation.query;
     case 'agent_tool':

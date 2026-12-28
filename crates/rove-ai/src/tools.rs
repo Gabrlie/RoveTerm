@@ -36,23 +36,61 @@ pub fn web_search_spec() -> Value {
     })
 }
 
-/// The tools' names, descriptions and argument schemas, for a session on `host`; `notes` adds
-/// the tools of the host's notes (a saved host) and `web_search` adds external web search.
+/// The tools' names, descriptions and argument schemas, for a session on `host`.
 pub fn specs(host: &str, notes: bool, web_search: bool) -> Value {
+    specs_with_capabilities(host, notes, false, false, web_search)
+}
+
+/// Full tool specification list including optional host notes, historical operation lookup,
+/// persistent AI memory, and web search.
+pub fn specs_with_capabilities(
+    host: &str,
+    notes: bool,
+    history: bool,
+    memory: bool,
+    web_search: bool,
+) -> Value {
     let mut specs = base_specs(host);
     if let Some(list) = specs.as_array_mut() {
         if notes {
             list.push(json!({
                 "name": "read_notes",
-                "description": format!("Read RoveTerm's notes about {host}: what runs there, what to watch for, earlier changes worth knowing."),
+                "description": format!("Read the user's manual notes about {host}: what runs there, what to watch for, earlier changes worth knowing."),
                 "inputSchema": { "type": "object", "properties": {} }
             }));
             list.push(json!({
                 "name": "update_notes",
-                "description": format!("Replace RoveTerm's notes about {host} with `text` (read them first and keep what still holds). Record lasting facts: services, versions, paths, decisions, changes you made. Usually needs the user's approval."),
+                "description": format!("Replace the user's manual notes about {host} with `text` (read them first and keep what still holds). Usually needs the user's approval."),
                 "inputSchema": { "type": "object", "properties": {
                     "text": { "type": "string", "description": "The whole notes, Markdown, at most 16 KiB" }
                 }, "required": ["text"] }
+            }));
+        }
+        if history {
+            list.push(json!({
+                "name": "recent_history",
+                "description": format!("Read concise summaries of earlier AI sessions, commands, and file edits on {host} (protected secret sessions omit sensitive details)."),
+                "inputSchema": { "type": "object", "properties": {
+                    "query": { "type": "string", "description": "Optional keyword filter to match titles, commands, or file paths" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 20, "description": "Maximum number of past sessions to return (default 5)" }
+                } }
+            }));
+        }
+        if memory {
+            list.push(json!({
+                "name": "read_memory",
+                "description": format!("Read persistent AI memory for {host} (`scope=\"host\"`) or cross-host user preferences (`scope=\"global\"`). Separate from manual host notes."),
+                "inputSchema": { "type": "object", "properties": {
+                    "scope": { "type": "string", "enum": ["host", "global"], "description": "Which memory scope to read" }
+                }, "required": ["scope"] }
+            }));
+            list.push(json!({
+                "name": "save_memory",
+                "description": format!("Save lasting operational knowledge about {host} (`scope=\"host\"`) or user preferences (`scope=\"global\"`). Read existing memory first and keep still-valid facts. NEVER store passwords, private keys, API keys, or tokens."),
+                "inputSchema": { "type": "object", "properties": {
+                    "scope": { "type": "string", "enum": ["host", "global"], "description": "Which memory scope to replace" },
+                    "text": { "type": "string", "description": "Concise Markdown memory, at most 8 KiB, no secrets" }
+                }, "required": ["scope", "text"] }
             }));
         }
         if web_search {
@@ -254,6 +292,34 @@ pub async fn call(
             let text = argument(arguments, "text")?;
             Ok(match session.update_notes(text).await {
                 Ok(()) => result("the notes are updated".into(), false),
+                Err(error) => result(error.message, true),
+            })
+        }
+        "recent_history" => {
+            let query = arguments.get("query").and_then(Value::as_str);
+            let limit = arguments
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map_or(5, |n| n.clamp(1, 20) as usize);
+            Ok(match session.read_history(query, limit).await {
+                Ok(text) if text.trim().is_empty() => result("(no earlier history for this host)".into(), false),
+                Ok(text) => result(text, false),
+                Err(error) => result(error.message, true),
+            })
+        }
+        "read_memory" => {
+            let scope = argument(arguments, "scope")?;
+            Ok(match session.read_memory(scope).await {
+                Ok(text) if text.trim().is_empty() => result("(memory is empty)".into(), false),
+                Ok(text) => result(text, false),
+                Err(error) => result(error.message, true),
+            })
+        }
+        "save_memory" => {
+            let scope = argument(arguments, "scope")?;
+            let text = argument(arguments, "text")?;
+            Ok(match session.save_memory(scope, text).await {
+                Ok(()) => result("memory saved".into(), false),
                 Err(error) => result(error.message, true),
             })
         }

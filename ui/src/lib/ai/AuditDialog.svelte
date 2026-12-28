@@ -37,6 +37,9 @@
     read_terminal: 'terminal_read',
     read_notes: 'notes_read',
     update_notes: 'notes_write',
+    read_history: 'history_read',
+    read_memory: 'memory_read',
+    save_memory: 'memory_write',
     web_search: 'web_search',
     agent_tool: 'tool_call',
   };

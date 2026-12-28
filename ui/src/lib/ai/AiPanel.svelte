@@ -5,6 +5,7 @@
   import IconButton from '../ui/IconButton.svelte';
   import Markdown from './Markdown.svelte';
   import AuditDialog from './AuditDialog.svelte';
+  import MemoryDialog from './MemoryDialog.svelte';
   import AgentLoginDialog from './AgentLoginDialog.svelte';
   import UsageMeter from './UsageMeter.svelte';
   import ModelPopover from './ModelPopover.svelte';
@@ -245,7 +246,11 @@
 
   let slashMenu = $state<HTMLDivElement>();
   let historyOpen = $state(false);
+  let memoryOpen = $state(false);
   let loginTarget = $state<{ agent: string; name: string } | null>(null);
+  const memoryHostScope = $derived(
+    context.kind === 'host' ? `host:${context.host_id}` : context.kind === 'local' ? 'local' : null,
+  );
   /** The title being typed, while renaming. */
   let renaming = $state<string | null>(null);
   $effect(() => {
@@ -525,7 +530,10 @@
         return operation.command ? { kind: 'text', text: operation.command } : null;
       case 'edit_file':
       case 'update_notes':
+      case 'save_memory':
         return operation.diff ? { kind: 'diff', text: operation.diff } : null;
+      case 'read_history':
+        return operation.query ? { kind: 'text', text: operation.query } : null;
       case 'read_file':
       case 'write_file':
       case 'list_dir':
@@ -687,7 +695,7 @@
               </div>
               {#if subject(item.operation)}<pre class="approval-subject selectable">{subject(item.operation)}</pre>{/if}
               {#if item.operation.op === 'agent_tool' && item.operation.detail}<p class="approval-detail selectable">{item.operation.detail}</p>{/if}
-              {#if item.operation.op === 'edit_file' || item.operation.op === 'update_notes'}
+              {#if item.operation.op === 'edit_file' || item.operation.op === 'update_notes' || item.operation.op === 'save_memory'}
                 <pre class="diff selectable">{#each item.operation.diff.split('\n') as line, at (at)}<span class:removed={line.startsWith('- ')} class:added={line.startsWith('+ ')}>{line}{'\n'}</span>{/each}</pre>
               {/if}
               <p class="approval-where">{item.agentTool ? t('ai.agentTool') : t('ai.on', { host: target.hostLabel ?? hostInText })}</p>
@@ -837,6 +845,7 @@
         {#if waitingSubagents.length > 0}<span class="sub-badge" aria-label={t('ai.subagents.waitingCount', { n: waitingCount(waitingSubagents) })}>{waitingCount(waitingSubagents)}</span>{/if}
       </button>
     {/if}
+    <IconButton icon="brain" small label={t('ai.memory.title')} onclick={() => (memoryOpen = true)} />
     <IconButton icon="history" small label={t('ai.history')} onclick={() => (historyOpen = true)} />
     <IconButton icon="settings" small label={t('ai.openSettings')} onclick={onsettings} />
   </div>
@@ -1033,6 +1042,9 @@
 
 {#if historyOpen}
   <AuditDialog role={fleet ? 'fleet' : 'assistant'} initial={chat.id ?? chat.resumeId} onclose={() => (historyOpen = false)} onresume={(summary, records) => void resume(summary, records)} />
+{/if}
+{#if memoryOpen}
+  <MemoryDialog hostScope={memoryHostScope} hostLabel={hostInText} onclose={() => (memoryOpen = false)} />
 {/if}
 {#if loginTarget}
   <AgentLoginDialog
